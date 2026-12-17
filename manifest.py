@@ -175,7 +175,7 @@ def publish_engine(root, chain, candidate, image_size, precision, requirements, 
         if previous is not None:
             os.link(root / "manifest.json", backup_manifest)
         for path in (candidate, manifest):
-            with path.open("rb") as handle:
+            with path.open("r+b") as handle:
                 os.fsync(handle.fileno())
         (root / "engines").mkdir(parents=True, exist_ok=True)
         try:
