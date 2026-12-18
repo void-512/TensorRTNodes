@@ -64,18 +64,22 @@ class _ExportUNet(torch.nn.Module):
 def materialize_unet(model, precision):
     if type(model.model.model_config) is not comfy.supported_models.SDXL:
         raise ManifestError("TensorRT export currently supports base SDXL UNets only.")
+    dtype = DTYPES[precision]
     comfy.model_management.load_models_gpu([model])
     state = model.model_state_dict_for_saving(model.model.diffusion_model, "diffusion_model.")
-    state = {name: value.to(device="cpu").detach().contiguous() for name, value in state.items()}
+    state = {
+        name: value.detach().to(device="cpu", dtype=dtype if value.is_floating_point() else value.dtype).contiguous()
+        for name, value in state.items()
+    }
     comfy.model_management.unload_model_and_clones(model)
     exported = comfy.sd.load_diffusion_model_state_dict(
-        state, model_options={"dtype": DTYPES[precision]}, disable_dynamic=True,
+        state, model_options={"dtype": dtype}, disable_dynamic=True,
     )
     state.clear()
     del state
     if exported is None:
         raise ManifestError("Could not reconstruct the materialized SDXL UNet for export.")
-    exported.model.diffusion_model.to(dtype=DTYPES[precision])
+    exported.model.diffusion_model.to(dtype=dtype)
     return exported
 
 

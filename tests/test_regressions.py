@@ -633,12 +633,14 @@ class MemoryTests(unittest.TestCase):
 
         def load_copy(state, **kwargs):
             self.assertEqual(state["weight"].device.type, "cpu")
+            self.assertEqual(state["weight"].dtype, torch.float16)
+            self.assertEqual(state["step"].dtype, torch.int64)
             self.assertFalse(state["weight"].requires_grad)
             events.append("copy")
             return exported
 
         model.model_state_dict_for_saving.side_effect = lambda *args: (
-            events.append("materialize") or {"weight": torch.ones(2, requires_grad=True)})
+            events.append("materialize") or {"weight": torch.ones(2, requires_grad=True), "step": torch.tensor([1], dtype=torch.int64)})
         with patch.object(exporter.comfy.model_management, "load_models_gpu", side_effect=lambda models: events.append("load")), \
              patch.object(exporter.comfy.model_management, "unload_model_and_clones", side_effect=lambda source: events.append("offload")) as offload, \
              patch.object(exporter.comfy.sd, "load_diffusion_model_state_dict", side_effect=load_copy):
