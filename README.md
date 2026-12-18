@@ -74,23 +74,9 @@ Run tests with ComfyUI's Python from the ComfyUI root:
 
 ```sh
 python custom_nodes/TensorRTNodes/tests/test_regressions.py
-python custom_nodes/TensorRTNodes/tests/test_benchmark.py
 TENSORRT_TEST_GPU=1 python custom_nodes/TensorRTNodes/tests/test_gpu.py
 ```
 
 The frontend control-locking tests use Node's built-in test runner: `node --test custom_nodes/TensorRTNodes/tests/test_storage_widgets.mjs`.
 
-GPU tests build small synthetic engines and test precision inspection, dynamic contexts, batching, replacement, output types, and repeated release/reload. They are not SDXL benchmarks. The GPU suite covers FP32, FP16 and BF16; `TENSORRT_TEST_PRECISIONS` can select a subset. Test artifacts stay under `dev_temp/tensorrt`.
-
-## Validation and measured performance
-
-The [performance investigation](PERFORMANCE.md) documents the supported precisions and the standalone `benchmark.py` diagnostics. Matched 1024×1024, B1 measurements on an RTX PRO 6000 Blackwell Server Edition with TensorRT 11.4.0.106 found:
-
-| Precision | Level 0 median | Level 3 median |
-| --- | ---: | ---: |
-| FP16 | 100.16 ms | 25.52 ms |
-| BF16 | 33.12 ms | 25.90 ms |
-
-These were observed-idle shared-GPU measurements, not exclusive hardware performance. Layer and kernel profiling attributed the level-0 gap to convolution and GEMM tactic selection. An independent cached FP16 rebuild reproduced the tactics and measured 25.54 ms. Larger workspace and optimization level 5 gave no material improvement; the UI defaults remain level 3 and 1024 MiB workspace.
-
-Validation covers source reconstruction and loading dtypes, package replacement/rollback, temporary-storage cleanup on success/failure/cancellation, RAM-control locking, dynamic context lengths, batching and engine release/reload. Standalone benchmark artifacts and tests use `ComfyUI/dev_temp`; normal generation uses the selected intermediate storage.
+GPU tests build small synthetic engines and test dynamic contexts, batching, replacement, output types, and repeated release/reload. The GPU suite covers FP32, FP16 and BF16; `TENSORRT_TEST_PRECISIONS` can select a subset. Test artifacts stay under `dev_temp/tensorrt`.
