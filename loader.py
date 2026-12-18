@@ -7,14 +7,13 @@ import torch
 import folder_paths
 import comfy.model_detection
 import comfy.model_management
-import comfy.model_patcher
 import comfy.patcher_extension
 import comfy.sd
 import comfy.supported_models
 import comfy.utils
 from comfy_api.latest import io
 
-from .manifest import ManifestError, load_manifest
+from .manifest import ManifestError, load_manifest, source_name
 from .provenance import TORCH_DTYPES, apply_lora, reconstruct, resolve_source, source_vae
 from .runtime import TensorRTUNet, TensorRTModelPatcher
 
@@ -33,8 +32,10 @@ def _packages():
 
 
 def _resolve_package(name):
-    if not name or Path(name).is_absolute() or "\\" in name or any(p in {"", ".", ".."} for p in name.split("/")):
-        raise ManifestError("Select a package under ComfyUI/models/tensorrt.")
+    try:
+        source_name(name)
+    except ManifestError as exc:
+        raise ManifestError("Select a package under ComfyUI/models/tensorrt.") from exc
     for root in folder_paths.get_folder_paths(PACKAGE_FOLDER):
         root = Path(root).resolve()
         candidate = (root / name).resolve()

@@ -1,13 +1,10 @@
 """Export the materialized SDXL UNet; keep source reconstruction at the node boundary."""
 from __future__ import annotations
 
-from collections import Counter
 from contextlib import ExitStack
 import gc
-import json
 import os
 from pathlib import Path
-import shutil
 import tempfile
 import traceback
 
@@ -18,9 +15,8 @@ import comfy.sd
 import comfy.supported_models
 from comfy.ldm.modules.attention import attention_pytorch
 
-from .manifest import PRECISIONS, ManifestError, engine_name, load_manifest, package_lock, package_name as default_package_name, publish_engine, source_name
-from .provenance import capture_dtypes, recover_chain, resolve_source
-from .runtime import validate_interface
+from .manifest import PRECISIONS, ManifestError, engine_name, package_lock, package_name as default_package_name, publish_engine, read_manifest, source_name
+from .provenance import capture_dtypes, recover_chain
 
 
 _CONTEXT_MIN = 77
@@ -75,6 +71,8 @@ def materialize_unet(model, precision):
     exported = comfy.sd.load_diffusion_model_state_dict(
         state, model_options={"dtype": DTYPES[precision]}, disable_dynamic=True,
     )
+    state.clear()
+    del state
     if exported is None:
         raise ManifestError("Could not reconstruct the materialized SDXL UNet for export.")
     exported.model.diffusion_model.to(dtype=DTYPES[precision])
@@ -85,20 +83,21 @@ def _export_onnx(unet, output, width, height, context_length, precision, batch_s
     dtype = DTYPES[precision]
     device = next(unet.parameters()).device
     wrapper = _ExportUNet(unet).eval()
-    latent = torch.randn((batch_size, 4, height // 8, width // 8), device=device, dtype=dtype)
-    timestep = torch.full((batch_size,), 500.0, device=device, dtype=torch.float32)
-    context = torch.randn((batch_size, context_length, 2048), device=device, dtype=dtype)
-    adm = torch.randn((batch_size, 2816), device=device, dtype=dtype)
-    torch.onnx.export(
-        wrapper, (latent, timestep, context, adm), str(output),
-        input_names=["latent", "timestep", "context", "adm"], output_names=["noise_pred"],
-        opset_version=18, dynamo=False, external_data=True,
-        dynamic_axes={"context": {1: "context_length"}}, do_constant_folding=True,
-    )
+    with torch.no_grad():
+        latent = torch.randn((batch_size, 4, height // 8, width // 8), device=device, dtype=dtype)
+        timestep = torch.full((batch_size,), 500.0, device=device, dtype=torch.float32)
+        context = torch.randn((batch_size, context_length, 2048), device=device, dtype=dtype)
+        adm = torch.randn((batch_size, 2816), device=device, dtype=dtype)
+        torch.onnx.export(
+            wrapper, (latent, timestep, context, adm), str(output),
+            input_names=["latent", "timestep", "context", "adm"], output_names=["noise_pred"],
+            opset_version=18, dynamo=False, external_data=True,
+            dynamic_axes={"context": {1: "context_length"}}, do_constant_folding=True,
+        )
     return output
 
 
-def _build_engine(onnx, engine, report, workspace_mib, context_profile, latent_shape, builder_optimization_level, precision):
+def _build_engine(onnx, engine, workspace_mib, context_profile, latent_shape, builder_optimization_level, precision):
     if len(latent_shape) != 4 or type(latent_shape[0]) is not int or latent_shape[0] <= 0:
         raise ManifestError(f"Invalid latent_shape for TensorRT build: {latent_shape!r}")
     batch_size = latent_shape[0]
@@ -113,7 +112,7 @@ def _build_engine(onnx, engine, report, workspace_mib, context_profile, latent_s
             self.messages.append(f"{severity}: {message}")
 
     logger = Logger()
-    builder = network = parser = config = profile = serialized = runtime = built = inspector = None
+    builder = network = parser = config = profile = serialized = None
     try:
         builder = trt.Builder(logger)
         network = builder.create_network(0)
@@ -121,15 +120,9 @@ def _build_engine(onnx, engine, report, workspace_mib, context_profile, latent_s
         if not parser.parse_from_file(str(onnx)):
             errors = "\n".join(str(parser.get_error(i)) for i in range(parser.num_errors))
             raise ManifestError(f"TensorRT {precision} ONNX parser failed:\n{errors}")
-        counts = Counter(str(network.get_layer(i).get_output(j).dtype)
-                         for i in range(network.num_layers) for j in range(network.get_layer(i).num_outputs)
-                         if network.get_layer(i).get_output(j) is not None)
-        requested = {"fp32": trt.DataType.FLOAT, "fp16": trt.DataType.HALF, "bf16": trt.DataType.BF16}[precision]
-        if not counts[str(requested)]:
-            raise ManifestError(f"ONNX graph has no {precision} tensors; actual types: {dict(counts)}")
         config = builder.create_builder_config()
         config.builder_optimization_level = builder_optimization_level
-        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+        config.profiling_verbosity = trt.ProfilingVerbosity.NONE
         # TensorRT 11 infers precision from the graph. Preserve default TF32 behavior.
         profile = builder.create_optimization_profile()
         profile.set_shape("context", *[(batch_size, context_profile[key], 2048) for key in ("min", "opt", "max")])
@@ -139,37 +132,15 @@ def _build_engine(onnx, engine, report, workspace_mib, context_profile, latent_s
         serialized = builder.build_serialized_network(network, config)
         if serialized is None:
             raise ManifestError(f"TensorRT {precision} compilation failed:\n" + "\n".join(logger.messages[-30:]))
-        # Release build-time CUDA allocations before loading the engine for inspection.
-        parser = network = config = profile = builder = None
-        runtime = trt.Runtime(logger)
-        built = runtime.deserialize_cuda_engine(serialized)
-        if built is None:
-            raise ManifestError("TensorRT engine failed immediate deserialization.")
-        actual_profile = validate_interface(built, trt, latent_shape)
-        if actual_profile != tuple(context_profile[key] for key in ("min", "opt", "max")):
-            raise ManifestError("Built TensorRT context profile does not match the request.")
-        inspector = built.create_engine_inspector()
-        inspection = json.loads(inspector.get_engine_information(trt.LayerInformationFormat.JSON))
-        layer_types = Counter()
-        for layer in inspection["Layers"]:
-            for tensor in layer.get("Inputs", []) + layer.get("Outputs", []):
-                layer_types[tensor["Datatype"]] += 1
-        expected_type = {"fp32": "Float", "fp16": "Half", "bf16": "BFloat16"}[precision]
-        if not layer_types[expected_type]:
-            raise ManifestError(f"Engine inspector reports no {precision} execution tensors: {dict(layer_types)}")
-        # Inspect tensor formats after TensorRT fusion/tactic selection.
-        result = {"precision": precision, "network_tensor_types": dict(counts), "engine_tensor_types": dict(layer_types), "engine_layers": inspection,
-                  "requirements": {"tensorrt_version": trt.__version__, "gpu_name": torch.cuda.get_device_name(),
-                                   "compute_capability": list(torch.cuda.get_device_capability())}}
-        engine.write_bytes(bytes(serialized))
-        report.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-        return result
-    except Exception:
-        report.write_text("\n".join(logger.messages) + "\n" + traceback.format_exc(), encoding="utf-8")
-        raise
+        with engine.open("wb") as handle:
+            handle.write(memoryview(serialized))
+        return {
+            "tensorrt_version": trt.__version__,
+            "gpu_name": torch.cuda.get_device_name(),
+            "compute_capability": list(torch.cuda.get_device_capability()),
+        }
     finally:
-        # Tracebacks retain locals on failure; close TensorRT owners before staging cleanup.
-        inspector = built = runtime = None
+        # Tracebacks retain locals on failure; release TensorRT owners before staging cleanup.
         parser = network = config = profile = builder = serialized = None
 
 
@@ -214,11 +185,6 @@ class ExportTensorRTPackage:
         if type(batch_size) is not int or batch_size <= 0:
             raise ManifestError("Batch size must be a positive integer.")
         chain = capture_dtypes(recover_chain(dynprompt, unique_id), model, clip, vae)
-        expected = Path(resolve_source("checkpoints", chain["base_model"])).resolve()
-        for patcher in (model, clip.patcher, vae.patcher):
-            factory = patcher.cached_patcher_init
-            if factory is None or Path(factory[1][0]).resolve() != expected:
-                raise ManifestError("Input patcher checkpoint does not match the recovered source graph.")
         root = _PACKAGE_ROOT.resolve()
         selected_name = package_name or default_package_name(chain)
         source_name(selected_name)
@@ -236,13 +202,14 @@ class ExportTensorRTPackage:
             temporary_root = temporary_root.resolve()
             temporary_root.mkdir(parents=True, exist_ok=True)
         with package_lock(str(package) + ".build"):
-            if package.exists() and load_manifest(package).chain != chain:
+            if (package / "manifest.json").exists() and read_manifest(package)["source"] != chain:
                 raise ManifestError("Existing package belongs to a different model chain. Select a different package_name for this checkpoint/LoRA configuration.")
             with ExitStack() as stack:
                 prefix = "comfy-tensorrt-" if keep_intermediates_in_ram else "build-"
                 staging = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=prefix, dir=temporary_root)))
-                candidate = staging / engine_name(chain, width, height)
-                report = staging / "build.json"
+                root.mkdir(parents=True, exist_ok=True)
+                publication = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".publish-", dir=root)))
+                candidate = publication / engine_name(chain, width, height)
                 exported = None
                 try:
                     exported = materialize_unet(model, precision)
@@ -254,12 +221,9 @@ class ExportTensorRTPackage:
                     gc.collect()
                     torch.cuda.empty_cache()
                     profile = {"min": _CONTEXT_MIN, "opt": optimization_context_length, "max": maximum_context_length}
-                    result = _build_engine(onnx, candidate, report, workspace_mib, profile,
-                                           (batch_size, 4, height // 8, width // 8), builder_optimization_level, precision)
-                    publication = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".publish-", dir=root)))
-                    output = publication / candidate.name
-                    shutil.move(str(candidate), str(output))
-                    publish_engine(package, chain, output, (width, height), precision, result["requirements"], publication)
+                    requirements = _build_engine(onnx, candidate, workspace_mib, profile,
+                                                 (batch_size, 4, height // 8, width // 8), builder_optimization_level, precision)
+                    publish_engine(package, chain, candidate, (width, height), precision, requirements, publication)
                 except BaseException as error:
                     # Failed tracing/build frames can retain the materialized UNet.
                     traceback.clear_frames(error.__traceback__)
@@ -274,8 +238,7 @@ class ExportTensorRTPackage:
                         exported = None
                         gc.collect()
                         torch.cuda.empty_cache()
-        types = result["engine_tensor_types"]
-        return {"ui": {"text": [f"TensorRT package: {package}\nRequested {precision} (batch_size={batch_size}); engine tensor types after fusion: {types}"]}}
+        return {"ui": {"text": [f"TensorRT package: {package}\nBuilt {precision} engine ({width}x{height}, batch_size={batch_size})."]}}
 
 
 NODE_CLASS_MAPPINGS = {"ExportTensorRTPackage": ExportTensorRTPackage}

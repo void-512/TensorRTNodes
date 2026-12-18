@@ -16,7 +16,7 @@ from unittest.mock import patch
 import test_regressions as support
 import torch
 
-from trtnodes.runtime import TensorRTUNet
+from trtnodes.runtime import TensorRTUNet, validate_interface
 
 
 class SmallUNet(torch.nn.Module):
@@ -31,22 +31,16 @@ class SmallUNet(torch.nn.Module):
 
 @unittest.skipUnless(os.environ.get("TENSORRT_TEST_GPU") == "1", "Set TENSORRT_TEST_GPU=1 to build CUDA engines")
 class EngineTests(unittest.TestCase):
-    def test_build_inspects_engine_without_creating_execution_context(self):
+    def test_build_releases_builder_without_creating_runtime(self):
         torch.set_grad_enabled(False)
         trt = support.exporter.validate_precision("fp16")
-        builder, parser, runtime = trt.Builder, trt.OnnxParser, trt.Runtime
+        builder, parser = trt.Builder, trt.OnnxParser
         references = []
 
         def track(factory, *args):
             resource = factory(*args)
             references.append(weakref.ref(resource))
             return resource
-
-        def create_runtime(logger):
-            self.assertEqual(len(references), 2)
-            self.assertTrue(all(reference() is None for reference in references),
-                            "Build resources must be released before inspection loads the engine")
-            return runtime(logger)
 
         support.TEST_ROOT.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=support.TEST_ROOT) as temporary:
@@ -55,10 +49,11 @@ class EngineTests(unittest.TestCase):
             onnx = support.exporter._export_onnx(model, root / "model.onnx", 64, 64, 77, "fp16")
             with patch.object(trt, "Builder", new=lambda logger: track(builder, logger)), \
                  patch.object(trt, "OnnxParser", new=lambda network, logger: track(parser, network, logger)), \
-                 patch.object(trt, "Runtime", new=create_runtime), \
-                 patch.object(trt.ICudaEngine, "create_execution_context", side_effect=AssertionError("Export must not create an execution context")):
-                support.exporter._build_engine(onnx, root / "candidate.engine", root / "build.json", 64,
+                 patch.object(trt, "Runtime", side_effect=AssertionError("Export must not deserialize the engine")):
+                support.exporter._build_engine(onnx, root / "candidate.engine", 64,
                     {"min": 77, "opt": 77, "max": 154}, (1, 4, 8, 8), 0, "fp16")
+            self.assertEqual(len(references), 2)
+            self.assertTrue(all(reference() is None for reference in references))
 
     def test_failed_parser_cleans_staging(self):
         support.TEST_ROOT.mkdir(parents=True, exist_ok=True)
@@ -67,7 +62,7 @@ class EngineTests(unittest.TestCase):
             onnx = root / "invalid.onnx"
             onnx.write_bytes(b"invalid ONNX")
             with self.assertRaisesRegex(support.manifest.ManifestError, "parser failed"):
-                support.exporter._build_engine(onnx, root / "candidate.engine", root / "failure.txt", 64,
+                support.exporter._build_engine(onnx, root / "candidate.engine", 64,
                     {"min": 77, "opt": 77, "max": 154}, (1, 4, 8, 8), 0, "fp16")
             self.assertFalse((root / "candidate.engine").exists())
         self.assertFalse(root.exists())
@@ -94,10 +89,10 @@ class EngineTests(unittest.TestCase):
                         onnx = support.exporter._export_onnx(model, root / f"{precision}.onnx", 64, 64, 77, precision)
                         maximum = 154 + index
                         profile = {"min": 77, "opt": 77 + index, "max": maximum}
-                        report = support.exporter._build_engine(onnx, candidate, root / "build.json", 64,
+                        requirements = support.exporter._build_engine(onnx, candidate, 64,
                             profile, (1, 4, 8, 8), 0, precision)
                         support.manifest.publish_engine(root / "package", support.SOURCE, candidate, (64, 64),
-                                                        precision, report["requirements"], root)
+                                                        precision, requirements, root)
                         (root / "previous.engine").unlink(missing_ok=True)
                         (root / "previous.json").unlink(missing_ok=True)
                         if runtime is None:
@@ -122,10 +117,10 @@ class EngineTests(unittest.TestCase):
                 model = SmallUNet().cuda().half()
                 model.load_state_dict(state)
                 onnx = support.exporter._export_onnx(model, root / "second.onnx", 128, 64, 77, "fp16")
-                report = support.exporter._build_engine(onnx, candidate, root / "second.json", 64,
+                requirements = support.exporter._build_engine(onnx, candidate, 64,
                     {"min": 77, "opt": 77, "max": 154}, (1, 4, 8, 16), 0, "fp16")
                 support.manifest.publish_engine(root / "package", support.SOURCE, candidate, (128, 64),
-                                                "fp16", report["requirements"], root)
+                                                "fp16", requirements, root)
                 self.assertEqual(len(support.manifest.load_manifest(root / "package").engines), 2)
                 wide = torch.randn(1, 4, 8, 16, device="cuda")
                 self.assertEqual(runtime(wide, timestep[:1], context=context[:1], y=adm[:1]).shape, wide.shape)
@@ -153,7 +148,7 @@ class EngineTests(unittest.TestCase):
             model = SmallUNet().cuda().half()
             candidate = root / "candidate.engine"
             onnx = support.exporter._export_onnx(model, root / "batch2.onnx", 64, 64, 77, "fp16", batch_size=2)
-            report = support.exporter._build_engine(onnx, candidate, root / "build.json", 64,
+            requirements = support.exporter._build_engine(onnx, candidate, 64,
                 {"min": 77, "opt": 77, "max": 154}, (2, 4, 8, 8), 0, "fp16")
 
             logger = trt.Logger(trt.Logger.ERROR)
@@ -161,13 +156,13 @@ class EngineTests(unittest.TestCase):
             built = runtime_trt.deserialize_cuda_engine(candidate.read_bytes())
             try:
                 with self.assertRaisesRegex(support.manifest.ManifestError, "Invalid TensorRT interface for latent"):
-                    support.exporter.validate_interface(built, trt, (1, 4, 8, 8))
+                    validate_interface(built, trt, (4, 8, 8), batch_size=1)
             finally:
                 built = None
                 runtime_trt = None
 
             support.manifest.publish_engine(root / "package", support.SOURCE, candidate, (64, 64),
-                                            "fp16", report["requirements"], root)
+                                            "fp16", requirements, root)
             runtime = TensorRTUNet(support.manifest.load_manifest(root / "package"))
             try:
                 for batch in (1, 2, 3, 4):

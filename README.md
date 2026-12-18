@@ -4,9 +4,9 @@ TensorRT 11.x, CUDA-enabled PyTorch, and ONNX are required. Supports base SDXL U
 
 Connect native **Load Checkpoint** (`CheckpointLoaderSimple`) and sequential **Load LoRA** nodes to **Export TensorRT Package (Fused Model)**. Supply matching MODEL/CLIP outputs and the checkpoint's VAE. Model-only LoRA loaders and zero, negative, fractional, repeated, and asymmetric MODEL/CLIP strengths are supported.
 
-The exporter reads its actual ComfyUI dynamic prompt, follows native loader connections, records filenames and both LoRA strengths in order, and checks the input patchers' checkpoint reload factories. Filenames and strengths must be literal loader settings. Independent MODEL/CLIP branches are combined in a deterministic order, with zero effective strength for an unused component. Unknown transformations, different base checkpoints, and linked source settings fail explicitly; no global loader hooks or manually duplicated source configuration are used.
+The exporter reads its actual ComfyUI dynamic prompt, follows native loader connections, and records filenames and both LoRA strengths in order. Filenames and strengths must be literal loader settings. Independent MODEL/CLIP branches are combined in a deterministic order, with zero effective strength for an unused component. Unknown transformations, different base checkpoints, and linked source settings fail explicitly; no global loader hooks or manually duplicated source configuration are used.
 
-Version 3 records the actual MODEL, CLIP, and VAE loading dtypes in `source.load_dtypes`. Native reconstruction uses those dtypes even when launch flags change. These describe the supplied source objects; changing engine precision leaves them unchanged. A loading-dtype change requires a separate source package.
+The manifest records the actual MODEL, CLIP, and VAE loading dtypes in `source.load_dtypes`. Native reconstruction uses those dtypes even when launch flags change. These describe the supplied source objects; changing engine precision leaves them unchanged. A loading-dtype change requires a separate source package.
 
 | Precision | Graph preparation |
 | --- | --- |
@@ -14,7 +14,7 @@ Version 3 records the actual MODEL, CLIP, and VAE loading dtypes in `source.load
 | `fp16` | FP16 graph with existing explicit higher precision operations preserved. |
 | `bf16` | BF16 graph with existing explicit higher precision operations preserved; requires SM80 or newer. |
 
-The exporter uses TensorRT 11's [strongly typed precision rules](https://docs.nvidia.com/deeplearning/tensorrt/latest/api/migration/tensorrt-10x-to-11x-python-api-patterns.html). Before publication, it inspects the engine interface, context profile, and precision without creating an execution context or running validation inference.
+The exporter uses TensorRT 11's [strongly typed precision rules](https://docs.nvidia.com/deeplearning/tensorrt/latest/api/migration/tensorrt-10x-to-11x-python-api-patterns.html) and writes the serialized plan directly to the package publication staging directory without post-build deserialization or validation inference.
 
 Patched weights are materialized through ComfyUI's state-dict API into a separate UNet in memory before ONNX tracing, resolving deferred patches without tracing the shared input model. No merged checkpoint is written.
 
@@ -40,7 +40,6 @@ Example manifest:
 
 ```json
 {
-  "format_version": 3,
   "source": {
     "base_model": "selected_model.safetensors",
     "load_dtypes": {"model": "float16", "clip": "float32", "vae": "float32"},
@@ -63,7 +62,7 @@ Example manifest:
 }
 ```
 
-Context profiles and tensor shapes/types are read from the engine itself. Plans require the recorded TensorRT version and GPU model/compute capability. Older manifests must be rebuilt into a new package folder; their source loading dtypes cannot be recovered reliably. Manifests contain no weight hashes, fingerprints, merged checkpoint paths, ONNX references, or build history. Keep source files available and unchanged; changing their contents under the same filenames requires rebuilding every resolution in that package.
+Context profiles, batch sizes, and tensor shapes/types are read from the engine itself. Plans require the recorded TensorRT version and GPU model/compute capability. Keep source files available and unchanged; changing their contents under the same filenames requires rebuilding every resolution in that package.
 
 **Load TensorRT Engine** takes `package` and returns MODEL, CLIP, VAE. It constructs a TensorRT-backed MODEL without loading a duplicate PyTorch UNet into VRAM, loads source CLIP/VAE, and reapplies CLIP LoRAs. Engine I/O is bound using actual FP32/FP16/BF16 tensor types. Unsupported resolutions and context lengths fail explicitly. Cached wrappers detect engine replacement. ComfyUI offloading releases execution contexts and engine allocations.
 

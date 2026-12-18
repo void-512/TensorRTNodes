@@ -84,8 +84,8 @@ class EngineSpec:
     compute_capability: tuple[int, int]
 
     @property
-    def latent_shape(self):
-        return (1, 4, self.image_size[1] // 8, self.image_size[0] // 8)
+    def spatial_shape(self):
+        return (4, self.image_size[1] // 8, self.image_size[0] // 8)
 
 
 @dataclass(frozen=True)
@@ -100,8 +100,8 @@ def read_manifest(root: str | Path) -> dict:
         data = json.loads((Path(root) / "manifest.json").read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ManifestError(f"Cannot read TensorRT manifest in {root}: {exc}") from exc
-    if not isinstance(data, dict) or data.get("format_version") != 3:
-        raise ManifestError("Unsupported TensorRT manifest; rebuild into a new package_name using format 3 with source dtype provenance.")
+    if not isinstance(data, dict):
+        raise ManifestError("Invalid TensorRT manifest.")
     validate_chain(data.get("source"))
     if "load_dtypes" not in data["source"]:
         raise ManifestError("Missing source dtype provenance; rebuild the TensorRT package.")
@@ -112,38 +112,33 @@ def read_manifest(root: str | Path) -> dict:
 
 def load_manifest(root) -> PackageManifest:
     root = Path(root).resolve()
-    with package_lock(root):
-        data = read_manifest(root)
-        engines = []
-        sizes = set()
-        for item in data.get("engines", []):
-            if not isinstance(item, dict) or not isinstance(item.get("image_size"), list):
-                raise ManifestError("Invalid TensorRT engine entry.")
-            size = tuple(item.get("image_size", ()))
-            if len(size) != 2 or any(type(v) is not int or v <= 0 or v % 8 for v in size) or size in sizes:
-                raise ManifestError("Invalid or duplicate TensorRT image resolution.")
-            sizes.add(size)
-            expected = "engines/" + engine_name(data["source"], *size)
-            if not isinstance(item.get("path"), str):
-                raise ManifestError("Invalid TensorRT engine path.")
-            path = (root / item["path"]).resolve()
-            if item.get("path") != expected or path.parent != (root / "engines").resolve() or root not in path.parents or not path.is_file():
-                raise ManifestError(f"Missing or unsafe engine path: {item.get('path')}")
-            requirements = item.get("requirements", {})
-            if not isinstance(requirements, dict):
-                raise ManifestError("Invalid TensorRT runtime requirements.")
-            raw_capability = requirements.get("compute_capability")
-            if not isinstance(raw_capability, list):
-                raise ManifestError("Invalid engine compute capability.")
-            capability = tuple(raw_capability)
-            version = requirements.get("tensorrt_version", "")
-            gpu = requirements.get("gpu_name", "")
-            if item.get("precision") not in PRECISIONS or len(capability) != 2 or not all(type(v) is int for v in capability) or not isinstance(version, str) or not version.startswith("11.") or not isinstance(gpu, str) or not gpu:
-                raise ManifestError("Invalid engine precision or runtime requirements.")
-            engines.append(EngineSpec(path, size, item["precision"], version, gpu, capability))
-        if not engines:
-            raise ManifestError("TensorRT package contains no engines.")
-        return PackageManifest(root, data["source"], tuple(engines))
+    data = read_manifest(root)
+    engines_dir = (root / "engines").resolve()
+    engines = []
+    sizes = set()
+    for item in data["engines"]:
+        if not isinstance(item, dict) or not isinstance(item.get("image_size"), list):
+            raise ManifestError("Invalid TensorRT engine entry.")
+        size = tuple(item["image_size"])
+        if len(size) != 2 or any(type(v) is not int or v <= 0 or v % 8 for v in size) or size in sizes:
+            raise ManifestError("Invalid or duplicate TensorRT image resolution.")
+        sizes.add(size)
+        expected = "engines/" + engine_name(data["source"], *size)
+        if item.get("path") != expected:
+            raise ManifestError(f"Missing or unsafe engine path: {item.get('path')}")
+        path = (root / expected).resolve()
+        if path.parent != engines_dir or not path.is_file():
+            raise ManifestError(f"Missing or unsafe engine path: {expected}")
+        requirements = item.get("requirements", {})
+        if not isinstance(requirements, dict) or not isinstance(requirements.get("compute_capability"), list):
+            raise ManifestError("Invalid TensorRT runtime requirements.")
+        capability = tuple(requirements["compute_capability"])
+        version = requirements.get("tensorrt_version", "")
+        gpu = requirements.get("gpu_name", "")
+        if item.get("precision") not in PRECISIONS or len(capability) != 2 or not all(type(v) is int for v in capability) or not isinstance(version, str) or not version or not isinstance(gpu, str) or not gpu:
+            raise ManifestError("Invalid engine precision or runtime requirements.")
+        engines.append(EngineSpec(path, size, item["precision"], version, gpu, capability))
+    return PackageManifest(root, data["source"], tuple(engines))
 
 
 def publish_engine(root, chain, candidate, image_size, precision, requirements, staging):
@@ -159,9 +154,7 @@ def publish_engine(root, chain, candidate, image_size, precision, requirements, 
             raise ManifestError(f"Refusing to write into an incomplete package: {root}")
         relative = "engines/" + engine_name(chain, *image_size)
         engine = root / relative
-        if engine.resolve().parent != (root / "engines").resolve() or root not in engine.resolve().parents:
-            raise ManifestError("Engine directory escapes its package.")
-        data = {"format_version": 3, "source": chain, "engines": [] if previous is None else [
+        data = {"source": chain, "engines": [] if previous is None else [
             item for item in previous["engines"] if item["image_size"] != list(image_size)
         ]}
         data["engines"].append({"path": relative, "image_size": list(image_size), "precision": precision, "requirements": requirements})
@@ -174,9 +167,6 @@ def publish_engine(root, chain, candidate, image_size, precision, requirements, 
             os.link(engine, backup_engine)
         if previous is not None:
             os.link(root / "manifest.json", backup_manifest)
-        for path in (candidate, manifest):
-            with path.open("r+b") as handle:
-                os.fsync(handle.fileno())
         (root / "engines").mkdir(parents=True, exist_ok=True)
         try:
             # Temp storage and the model directory must share a filesystem for atomic replacement.

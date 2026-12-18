@@ -460,7 +460,7 @@ def wrapper_runtime(build_info, prepared):
         os.link(source, destination)
     requirements = {"tensorrt_version": trt.__version__, "gpu_name": torch.cuda.get_device_name(),
                     "compute_capability": list(torch.cuda.get_device_capability())}
-    write_json(root / "manifest.json", {"format_version": 3, "source": prepared["source"], "engines": [{
+    write_json(root / "manifest.json", {"source": prepared["source"], "engines": [{
         "path": "engines/" + source.name, "image_size": [prepared["width"], prepared["height"]],
         "precision": prepared["precision"], "requirements": requirements}]})
     return modules["runtime"].TensorRTUNet(modules["manifest"].load_manifest(root))

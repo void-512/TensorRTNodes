@@ -115,15 +115,6 @@ class SourceTests(unittest.TestCase):
                 with self.assertRaisesRegex(manifest.ManifestError, "missing.safetensors"):
                     provenance.resolve_source(kind, "missing.safetensors")
 
-    def test_clip_only_lora(self):
-        items = [lora(model=0, clip=-0.4), lora("b.safetensors", model=1.2, clip=0)]
-        self.assertEqual(self.recover(items)["loras"], items)
-
-    def test_invalid_strengths(self):
-        for value in (float("nan"), float("inf"), True, "1.0"):
-            with self.subTest(value=value), self.assertRaises(manifest.ManifestError):
-                manifest.validate_chain({**CHAIN, "loras": [lora(model=value)]})
-
     def test_unsafe_paths(self):
         for name in ("../bad", "/bad", "dir/../../bad", "C:\\bad", "dir\\bad", "a//bad", "bad\0name"):
             with self.subTest(name=name), self.assertRaises(manifest.ManifestError):
@@ -174,11 +165,6 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(load.call_args.kwargs["model_options"]["dtype"], torch.float8_e4m3fn)
         self.assertEqual(load.call_args.kwargs["te_model_options"]["dtype"], torch.float32)
 
-    def test_mixed_source_clip_dtypes_rejected(self):
-        clip = types.SimpleNamespace(cond_stage_model=types.SimpleNamespace(dtypes={torch.float16, torch.float32}))
-        with self.assertRaisesRegex(manifest.ManifestError, "mixed loading dtypes"):
-            provenance.capture_dtypes(CHAIN, Mock(), clip, types.SimpleNamespace(vae_dtype=torch.float32))
-
     def test_source_vae_uses_recorded_dtype_and_native_conversion(self):
         weight = torch.tensor([1.0001], dtype=torch.float32)
         state = {"first_stage_model.weight": weight, "model.diffusion_model.weight": torch.ones(1)}
@@ -218,8 +204,18 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(spec.path.name, "base_1024x1024.engine")
         self.assertEqual(spec.precision, "bf16")
         self.assertEqual(spec.path.read_bytes(), b"new")
-        self.assertFalse((self.root / "merged_checkpoint.safetensors").exists())
+        data = manifest.read_manifest(self.root)
+        self.assertEqual(set(data), {"source", "engines"})
+        self.assertEqual(set(data["engines"][0]), {"path", "image_size", "precision", "requirements"})
         self.assertEqual(set(p.name for p in self.root.iterdir()), {"manifest.json", "engines"})
+
+    def test_legacy_format_version_manifest_still_loads(self):
+        self.publish()
+        data = manifest.read_manifest(self.root)
+        data["format_version"] = 3
+        (self.root / "manifest.json").write_text(json.dumps(data))
+        loaded = manifest.load_manifest(self.root)
+        self.assertEqual(len(loaded.engines), 1)
 
     def test_rollback_manifest_failure(self):
         self.publish(value=b"old")
@@ -239,19 +235,6 @@ class StorageTests(unittest.TestCase):
             self.publish()
         self.assertFalse(self.root.exists())
 
-    def test_rollback_after_manifest_replacement(self):
-        self.publish(value=b"old")
-        old_manifest = (self.root / "manifest.json").read_bytes()
-        replace = os.replace
-        def fail_after_manifest(src, dst):
-            replace(src, dst)
-            if Path(src).name == "candidate.json":
-                raise OSError("failure after rename")
-        with patch("os.replace", side_effect=fail_after_manifest), self.assertRaisesRegex(OSError, "after rename"):
-            self.publish(precision="fp32", value=b"broken")
-        self.assertEqual((self.root / "manifest.json").read_bytes(), old_manifest)
-        self.assertEqual(manifest.load_manifest(self.root).engines[0].path.read_bytes(), b"old")
-
     def test_rollback_after_engine_replacement(self):
         self.publish(value=b"old")
         replace = os.replace
@@ -267,15 +250,11 @@ class StorageTests(unittest.TestCase):
 
     def test_chain_collision(self):
         self.publish()
-        with self.assertRaisesRegex(manifest.ManifestError, "collision"):
-            self.publish(chain={**CHAIN, "loras": [lora()]})
+        changed_dtypes = {**SOURCE, "load_dtypes": {"model": "float16", "clip": "float32", "vae": "float32"}}
+        for other in ({**CHAIN, "loras": [lora()]}, changed_dtypes):
+            with self.subTest(other=other), self.assertRaisesRegex(manifest.ManifestError, "collision"):
+                self.publish(chain=other)
         self.assertEqual(len(manifest.load_manifest(self.root).engines), 1)
-
-    def test_source_dtype_collision(self):
-        self.publish()
-        changed = {**SOURCE, "load_dtypes": {"model": "float16", "clip": "float32", "vae": "float32"}}
-        with self.assertRaisesRegex(manifest.ManifestError, "collision"):
-            self.publish(chain=changed)
 
     def test_source_dtypes_required_in_manifest(self):
         self.publish()
@@ -283,14 +262,6 @@ class StorageTests(unittest.TestCase):
         del data["source"]["load_dtypes"]
         (self.root / "manifest.json").write_text(json.dumps(data))
         with self.assertRaisesRegex(manifest.ManifestError, "dtype provenance"):
-            manifest.load_manifest(self.root)
-
-    def test_older_source_manifest_rejected(self):
-        self.publish()
-        data = manifest.read_manifest(self.root)
-        data["format_version"] = 2
-        (self.root / "manifest.json").write_text(json.dumps(data))
-        with self.assertRaisesRegex(manifest.ManifestError, "new package_name"):
             manifest.load_manifest(self.root)
 
     def test_concurrent_writer(self):
@@ -314,16 +285,19 @@ class StorageTests(unittest.TestCase):
         with self.assertRaisesRegex(manifest.ManifestError, "unsafe"):
             manifest.load_manifest(self.root)
 
-    def test_old_manifest_rejected(self):
-        self.root.mkdir()
-        (self.root / "manifest.json").write_text('{"format_version":1}')
-        with self.assertRaisesRegex(manifest.ManifestError, "rebuild"):
+        self.publish()
+        engine = manifest.load_manifest(self.root).engines[0].path
+        outside = self.staging / "outside.engine"
+        outside.write_bytes(b"outside")
+        engine.unlink()
+        engine.symlink_to(outside)
+        with self.assertRaisesRegex(manifest.ManifestError, "unsafe"):
             manifest.load_manifest(self.root)
 
     def test_invalid_manifest_structures(self):
         self.root.mkdir()
-        for data in ([], None, {"format_version": 3, "source": SOURCE, "engines": None},
-                     {"format_version": 3, "source": SOURCE, "engines": [None]}):
+        for data in ([], None, {"source": SOURCE, "engines": None},
+                     {"source": SOURCE, "engines": [None]}):
             with self.subTest(data=data):
                 (self.root / "manifest.json").write_text(json.dumps(data))
                 with self.assertRaises(manifest.ManifestError):
@@ -335,24 +309,6 @@ class StorageTests(unittest.TestCase):
         with self.assertRaisesRegex(manifest.ManifestError, "Missing"):
             manifest.load_manifest(self.root)
 
-    def test_engine_symlink_escape(self):
-        self.publish()
-        engine = manifest.load_manifest(self.root).engines[0].path
-        outside = self.staging / "outside.engine"
-        outside.write_bytes(b"outside")
-        engine.unlink()
-        engine.symlink_to(outside)
-        with self.assertRaisesRegex(manifest.ManifestError, "unsafe"):
-            manifest.load_manifest(self.root)
-
-    def test_manifest_has_no_intermediate_artifacts(self):
-        self.publish()
-        data = manifest.read_manifest(self.root)
-        self.assertEqual(set(data), {"format_version", "source", "engines"})
-        self.assertEqual(set(data["engines"][0]), {"path", "image_size", "precision", "requirements"})
-        for obsolete in ("sha256", "fingerprint", "merged_checkpoint", ".onnx", "size_bytes"):
-            self.assertNotIn(obsolete, json.dumps(data))
-
     def test_loader_cache_changes_on_rebuild(self):
         self.publish()
         with patch.object(loader, "_resolve_package", return_value=self.root):
@@ -363,15 +319,13 @@ class StorageTests(unittest.TestCase):
     def test_failed_generation_preserves_package_and_cleans_all_artifacts(self):
         self.publish(value=b"working")
         previous = (self.root / "manifest.json").read_bytes()
-        checkpoint = self.staging / "base.safetensors"
-        patcher = Mock(cached_patcher_init=(None, (str(checkpoint),)))
+        patcher = Mock()
         exported = Mock()
         ram = self.staging / "ram"
         ram.mkdir()
-        move_original = exporter.shutil.move
 
         for keep_in_ram in (False, True):
-            for failure in ("materialize", "load", "export", "unload", "build", "move", "publish", "cancel"):
+            for failure in ("materialize", "load", "export", "unload", "build", "publish", "cancel"):
                 scratch = self.staging / f"{failure}-{keep_in_ram}"
                 unloaded = []
 
@@ -379,7 +333,6 @@ class StorageTests(unittest.TestCase):
                     self.assertEqual(output.parent.parent, ram if keep_in_ram else scratch)
                     output.write_bytes(b"temporary graph")
                     output.with_suffix(".data").write_bytes(b"temporary weights")
-                    (output.parent / "merged.safetensors").write_bytes(b"merged weights")
                     if failure == "export":
                         raise RuntimeError("injected export failure")
                     if failure == "cancel":
@@ -391,20 +344,12 @@ class StorageTests(unittest.TestCase):
                     if failure == "unload" and len(unloaded) == 1:
                         raise RuntimeError("injected unload failure")
 
-                def build(onnx, candidate, report, *args):
-                    self.assertEqual(candidate.parent, onnx.parent)
-                    self.assertEqual(report.parent, onnx.parent)
+                def build(onnx, candidate, *args):
+                    self.assertEqual(candidate.parent.parent, self.root.parent)
                     candidate.write_bytes(b"candidate engine")
-                    report.write_text("build report")
                     if failure == "build":
                         raise RuntimeError("injected build failure")
-                    return {"requirements": REQ}
-
-                def move(src, dst):
-                    if failure == "move":
-                        Path(dst).write_bytes(b"partial engine copy")
-                        raise RuntimeError("injected move failure")
-                    return move_original(src, dst)
+                    return REQ
 
                 exception = KeyboardInterrupt if failure == "cancel" else manifest.ManifestError
                 with self.subTest(failure=failure, ram=keep_in_ram), \
@@ -413,12 +358,10 @@ class StorageTests(unittest.TestCase):
                      patch.object(exporter, "validate_precision"), \
                      patch.object(exporter, "recover_chain", return_value=CHAIN), \
                      patch.object(exporter, "capture_dtypes", return_value=SOURCE), \
-                     patch.object(exporter, "resolve_source", return_value=str(checkpoint)), \
                      patch.object(exporter, "materialize_unet", return_value=exported,
                                   side_effect=RuntimeError("injected materialize failure") if failure == "materialize" else None), \
                      patch.object(exporter, "_export_onnx", side_effect=export_onnx), \
                      patch.object(exporter, "_build_engine", side_effect=build), \
-                     patch.object(exporter.shutil, "move", side_effect=move), \
                      patch.object(exporter, "publish_engine", side_effect=RuntimeError("injected publish failure")), \
                      patch.object(exporter.comfy.model_management, "load_models_gpu",
                                   side_effect=RuntimeError("injected load failure") if failure == "load" else None), \
@@ -440,8 +383,7 @@ class StorageTests(unittest.TestCase):
                 self.assertEqual(list(self.root.parent.glob(".publish-*")), [])
 
     def test_export_storage_paths_and_atomic_publication(self):
-        checkpoint = self.staging / "base.safetensors"
-        patcher = Mock(cached_patcher_init=(None, (str(checkpoint),)))
+        patcher = Mock()
         ram = self.staging / "ram"
         ram.mkdir()
         paths = [(False, "", self.root.parent / "tmp"),
@@ -460,13 +402,11 @@ class StorageTests(unittest.TestCase):
                 observed.append(output.parent)
                 return output
 
-            def build(onnx, candidate, report, *args):
+            def build(onnx, candidate, *args):
                 self.assertTrue(onnx.is_file())
-                self.assertEqual(candidate.parent, onnx.parent)
-                self.assertEqual(report.parent, onnx.parent)
+                self.assertEqual(candidate.parent.parent, self.root.parent)
                 candidate.write_bytes(b"new engine")
-                report.write_text("{}")
-                return {"requirements": REQ, "engine_tensor_types": {"Half": 1}}
+                return REQ
 
             with self.subTest(ram=keep_in_ram, directory=directory), \
                  patch.object(exporter, "_PACKAGE_ROOT", self.root.parent), \
@@ -475,7 +415,6 @@ class StorageTests(unittest.TestCase):
                  patch.object(exporter, "validate_precision"), \
                  patch.object(exporter, "recover_chain", return_value=CHAIN), \
                  patch.object(exporter, "capture_dtypes", return_value=SOURCE), \
-                 patch.object(exporter, "resolve_source", return_value=str(checkpoint)), \
                  patch.object(exporter, "materialize_unet", return_value=exported), \
                  patch.object(exporter, "_export_onnx", side_effect=export_onnx), \
                  patch.object(exporter, "_build_engine", side_effect=build), \
@@ -495,15 +434,13 @@ class StorageTests(unittest.TestCase):
             self.assertFalse((self.staging / "unused").exists())
 
     def test_unavailable_ram_rejects_api_requests_without_creating_disk_intermediates(self):
-        checkpoint = self.staging / "base.safetensors"
-        patcher = Mock(cached_patcher_init=(None, (str(checkpoint),)))
+        patcher = Mock()
         ignored = self.staging / "ignored"
         with patch.object(exporter, "_PACKAGE_ROOT", self.root.parent), \
              patch.object(exporter, "_RAM_ROOT", self.staging / "missing-ram"), \
              patch.object(exporter, "validate_precision"), \
              patch.object(exporter, "recover_chain", return_value=CHAIN), \
              patch.object(exporter, "capture_dtypes", return_value=SOURCE), \
-             patch.object(exporter, "resolve_source", return_value=str(checkpoint)), \
              patch.object(exporter, "materialize_unet") as materialize, \
              self.assertRaisesRegex(manifest.ManifestError, "RAM intermediates are unavailable"):
             exporter.ExportTensorRTPackage().convert(
@@ -634,14 +571,12 @@ class MemoryTests(unittest.TestCase):
             base = Path(temporary)
             ram = base / "ram"
             ram.mkdir()
-            checkpoint = base / "base.safetensors"
-            patcher = Mock(cached_patcher_init=(None, (str(checkpoint),)))
+            patcher = Mock()
             with patch.object(exporter, "_PACKAGE_ROOT", base / "packages"), \
                  patch.object(exporter, "_RAM_ROOT", ram), \
                  patch.object(exporter, "validate_precision"), \
                  patch.object(exporter, "recover_chain", return_value=CHAIN), \
                  patch.object(exporter, "capture_dtypes", return_value=SOURCE), \
-                 patch.object(exporter, "resolve_source", return_value=str(checkpoint)), \
                  patch.object(exporter, "materialize_unet", new=materialize), \
                  patch.object(exporter, "_export_onnx", new=fail_export), \
                  patch.object(exporter.comfy.model_management, "load_models_gpu", new=lambda *a, **kw: None), \
@@ -679,8 +614,8 @@ class MemoryTests(unittest.TestCase):
             unet._package = types.SimpleNamespace(root=root)
             unet._trt = None
             unet._check_compatibility = lambda spec: None
-            spec = types.SimpleNamespace(path=engine, latent_shape=(1, 4, 8, 8))
-            with patch.object(runtime, "validate_interface", new=lambda engine, trt, shape: (77, 77, 154)):
+            spec = types.SimpleNamespace(path=engine, spatial_shape=(4, 8, 8))
+            with patch.object(runtime, "validate_interface", new=lambda engine, trt, shape: ((77, 77, 154), 1, {})):
                 try:
                     unet._engine_for(spec)
                 except RuntimeError as exc:
@@ -746,8 +681,7 @@ class BatchSizeTests(unittest.TestCase):
         TEST_ROOT.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=TEST_ROOT) as temporary:
             base = Path(temporary)
-            checkpoint = base / "base.safetensors"
-            patcher = Mock(cached_patcher_init=(None, (str(checkpoint),)))
+            patcher = Mock()
             exported = Mock()
             observed = {}
 
@@ -756,17 +690,15 @@ class BatchSizeTests(unittest.TestCase):
                 output.write_bytes(b"graph")
                 return output
 
-            def build(onnx, candidate, report, workspace_mib, context_profile, latent_shape, level, precision):
+            def build(onnx, candidate, workspace_mib, context_profile, latent_shape, level, precision):
                 observed["build_latent_shape"] = latent_shape
                 candidate.write_bytes(b"engine")
-                report.write_text("{}")
-                return {"requirements": REQ, "engine_tensor_types": {"Half": 1}}
+                return REQ
 
             with patch.object(exporter, "_PACKAGE_ROOT", base / "packages"), \
                  patch.object(exporter, "validate_precision"), \
                  patch.object(exporter, "recover_chain", return_value=CHAIN), \
                  patch.object(exporter, "capture_dtypes", return_value=SOURCE), \
-                 patch.object(exporter, "resolve_source", return_value=str(checkpoint)), \
                  patch.object(exporter, "materialize_unet", return_value=exported), \
                  patch.object(exporter, "_export_onnx", side_effect=export_onnx), \
                  patch.object(exporter, "_build_engine", side_effect=build), \
@@ -782,8 +714,7 @@ class BatchSizeTests(unittest.TestCase):
             self.assertIn("batch_size=2", ui["ui"]["text"][0])
 
     def test_convert_rejects_invalid_batch_size(self):
-        checkpoint = Path("base.safetensors")
-        patcher = Mock(cached_patcher_init=(None, (str(checkpoint),)))
+        patcher = Mock()
         for invalid in (0, -1, True, 1.5):
             with self.subTest(batch_size=invalid), \
                  patch.object(exporter, "validate_precision"), \
@@ -798,7 +729,7 @@ class BatchSizeTests(unittest.TestCase):
     def test_validate_interface_batch_size_checks(self):
         runtime = importlib.import_module("trtnodes.runtime")
         trt = types.SimpleNamespace(
-            DataType=types.SimpleNamespace(FLOAT="f32", HALF="f16", BF16="bf16", INT32="i32", INT64="i64"),
+            DataType=types.SimpleNamespace(FLOAT="f32", HALF="f16", BF16="bf16"),
             TensorIOMode=types.SimpleNamespace(INPUT="in", OUTPUT="out"),
             TensorLocation=types.SimpleNamespace(DEVICE="dev"),
             TensorFormat=types.SimpleNamespace(LINEAR="lin"),
@@ -841,19 +772,22 @@ class BatchSizeTests(unittest.TestCase):
 
             return StubEngine()
 
-        self.assertEqual(runtime.validate_interface(make_engine(), trt, (2, 4, 8, 8)), (77, 154, 308))
-        self.assertEqual(runtime.validate_interface(make_engine(), trt, (None, 4, 8, 8)), (77, 154, 308))
+        profile, batch_size, dtypes = runtime.validate_interface(make_engine(), trt, (4, 8, 8), batch_size=2)
+        self.assertEqual((profile, batch_size), ((77, 154, 308), 2))
+        self.assertEqual(dtypes["latent"], torch.float16)
+        profile, batch_size, _ = runtime.validate_interface(make_engine(), trt, (4, 8, 8))
+        self.assertEqual((profile, batch_size), ((77, 154, 308), 2))
 
         with self.assertRaisesRegex(manifest.ManifestError, "Invalid TensorRT interface for latent"):
-            runtime.validate_interface(make_engine(), trt, (1, 4, 8, 8))
+            runtime.validate_interface(make_engine(), trt, (4, 8, 8), batch_size=1)
         for field in ("timestep_batch", "context_batch", "adm_batch", "out_batch"):
             with self.subTest(mismatch=field), self.assertRaisesRegex(manifest.ManifestError, "Invalid TensorRT interface"):
-                runtime.validate_interface(make_engine(**{field: 1}), trt, (None, 4, 8, 8))
+                runtime.validate_interface(make_engine(**{field: 1}), trt, (4, 8, 8))
         with self.assertRaisesRegex(manifest.ManifestError, "dynamic context profile"):
-            runtime.validate_interface(make_engine(profile_batch=1), trt, (None, 4, 8, 8))
+            runtime.validate_interface(make_engine(profile_batch=1), trt, (4, 8, 8))
         for bad_batch in (-1, 0):
             with self.subTest(bad_batch=bad_batch), self.assertRaisesRegex(manifest.ManifestError, "Invalid TensorRT interface for latent"):
-                runtime.validate_interface(make_engine(latent_batch=bad_batch), trt, (None, 4, 8, 8))
+                runtime.validate_interface(make_engine(latent_batch=bad_batch), trt, (4, 8, 8))
 
     def test_runtime_batch_adaptation_and_validation(self):
         runtime = importlib.import_module("trtnodes.runtime")

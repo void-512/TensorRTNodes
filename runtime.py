@@ -7,49 +7,44 @@ import torch
 import comfy.model_management
 import comfy.model_patcher
 
-from .manifest import EngineSpec, ManifestError, PackageManifest, load_manifest, package_lock
+from .manifest import EngineSpec, ManifestError, PackageManifest, load_manifest
 
 
 IO_NAMES = {"latent", "timestep", "context", "adm", "noise_pred"}
 
 
 def torch_dtype(trt, dtype):
-    types = {trt.DataType.FLOAT: torch.float32, trt.DataType.HALF: torch.float16,
-             trt.DataType.BF16: torch.bfloat16, trt.DataType.INT32: torch.int32, trt.DataType.INT64: torch.int64}
+    types = {trt.DataType.FLOAT: torch.float32, trt.DataType.HALF: torch.float16, trt.DataType.BF16: torch.bfloat16}
     if dtype not in types:
         raise ManifestError(f"Unsupported TensorRT I/O dtype: {dtype}. Use FP32, FP16, or BF16 external bindings.")
     return types[dtype]
 
 
-def validate_interface(engine, trt, latent_shape):
-    if len(latent_shape) != 4:
-        raise ManifestError(f"Invalid latent shape: {latent_shape!r}.")
+def validate_interface(engine, trt, spatial_shape, batch_size=None):
     names = {engine.get_tensor_name(i) for i in range(engine.num_io_tensors)}
     if names != IO_NAMES or engine.num_optimization_profiles != 1:
         raise ManifestError(f"Expected one SDXL profile and I/O {sorted(IO_NAMES)}, got {sorted(names)}.")
-    if latent_shape[0] is None:
+    if batch_size is None:
         actual_latent = tuple(engine.get_tensor_shape("latent"))
         if len(actual_latent) != 4 or actual_latent[0] <= 0:
             raise ManifestError(f"Invalid TensorRT interface for latent: {actual_latent}.")
         batch_size = int(actual_latent[0])
-    else:
-        if type(latent_shape[0]) is not int or latent_shape[0] <= 0:
-            raise ManifestError(f"Invalid latent batch size: {latent_shape[0]!r}.")
-        batch_size = latent_shape[0]
-    expected_latent = (batch_size, *latent_shape[1:])
+    elif type(batch_size) is not int or batch_size <= 0:
+        raise ManifestError(f"Invalid expected batch size: {batch_size!r}.")
+    expected_latent = (batch_size, *spatial_shape)
     shapes = {"latent": expected_latent, "timestep": (batch_size,), "context": (batch_size, -1, 2048), "adm": (batch_size, 2816), "noise_pred": expected_latent}
+    dtypes = {}
     for name, shape in shapes.items():
         mode = trt.TensorIOMode.OUTPUT if name == "noise_pred" else trt.TensorIOMode.INPUT
         if tuple(engine.get_tensor_shape(name)) != shape or engine.get_tensor_mode(name) != mode:
             raise ManifestError(f"Invalid TensorRT interface for {name}: {engine.get_tensor_shape(name)}.")
         if engine.get_tensor_location(name) != trt.TensorLocation.DEVICE or engine.get_tensor_format(name) != trt.TensorFormat.LINEAR:
             raise ManifestError(f"TensorRT {name} must use linear CUDA memory.")
-        if torch_dtype(trt, engine.get_tensor_dtype(name)) not in (torch.float32, torch.float16, torch.bfloat16):
-            raise ManifestError(f"TensorRT {name} must expose floating-point I/O.")
+        dtypes[name] = torch_dtype(trt, engine.get_tensor_dtype(name))
     profile = engine.get_tensor_profile_shape("context", 0)
     if len(profile) != 3 or any(tuple(v)[::2] != (batch_size, 2048) or v[1] <= 0 for v in profile):
         raise ManifestError("Invalid TensorRT dynamic context profile.")
-    return tuple(int(v[1]) for v in profile)
+    return tuple(int(v[1]) for v in profile), batch_size, dtypes
 
 
 def _pad_batch(tensor, batch_size):
@@ -64,7 +59,8 @@ class _LoadedEngine:
     engine: object
     context: object
     profile: tuple[int, int, int]
-    batch_size: int = 1
+    batch_size: int
+    dtypes: dict[str, torch.dtype]
 
 
 class TensorRTUNet(torch.nn.Module):
@@ -118,9 +114,9 @@ class TensorRTUNet(torch.nn.Module):
             self._release_active_engine()
             self._package = package
             self._manifest_stamp = stamp
-        shape = (1, *tuple(latent.shape[1:]))
+        spatial = tuple(latent.shape[1:])
         for spec in self._package.engines:
-            if spec.latent_shape == shape:
+            if spec.spatial_shape == spatial:
                 return spec
         supported = ", ".join(f"{v.image_size[0]}x{v.image_size[1]}" for v in self._package.engines)
         raise RuntimeError(f"Unsupported TensorRT latent shape {tuple(latent.shape)}. Available image resolutions: {supported}.")
@@ -134,19 +130,17 @@ class TensorRTUNet(torch.nn.Module):
         self._release_active_engine()
         if self._runtime is None:
             self._runtime = self._trt.Runtime(self._logger)
-        with package_lock(self._package.root):
-            engine = self._runtime.deserialize_cuda_engine(spec.path.read_bytes())
+        engine = self._runtime.deserialize_cuda_engine(spec.path.read_bytes())
         if engine is None:
             raise RuntimeError(f"TensorRT failed to deserialize engine: {spec.path.name}")
         context = None
         try:
-            profile = validate_interface(engine, self._trt, (None, *spec.latent_shape[1:]))
+            profile, batch_size, dtypes = validate_interface(engine, self._trt, spec.spatial_shape)
             context = engine.create_execution_context()
             if context is None:
                 raise RuntimeError(f"TensorRT failed to create an execution context: {spec.path.name}")
-            batch_size = int(engine.get_tensor_shape("latent")[0])
             completion = torch.cuda.Event()
-            self._loaded = _LoadedEngine(engine, context, profile, batch_size)
+            self._loaded = _LoadedEngine(engine, context, profile, batch_size, dtypes)
             self._completion = completion
         finally:
             context = engine = None
@@ -179,12 +173,12 @@ class TensorRTUNet(torch.nn.Module):
             raise RuntimeError(f"TensorRT context has {context.shape[1]} tokens; {spec.path.name} supports {loaded.profile[0]}-{loaded.profile[2]} (opt {loaded.profile[1]}).")
         tensors = {"latent": x, "timestep": timesteps, "context": context, "adm": y}
         for name, tensor in tensors.items():
-            tensor = tensor.to(device=x.device, dtype=torch_dtype(self._trt, loaded.engine.get_tensor_dtype(name))).contiguous()
+            tensor = tensor.to(device=x.device, dtype=loaded.dtypes[name]).contiguous()
             tensors[name] = tensor
             if not loaded.context.set_input_shape(name, tuple(tensor.shape)):
                 raise RuntimeError(f"TensorRT rejected {name} shape {tuple(tensor.shape)}.")
         output_shape = tuple(loaded.context.get_tensor_shape("noise_pred"))
-        tensors["noise_pred"] = torch.empty(output_shape, device=x.device, dtype=torch_dtype(self._trt, loaded.engine.get_tensor_dtype("noise_pred")))
+        tensors["noise_pred"] = torch.empty(output_shape, device=x.device, dtype=loaded.dtypes["noise_pred"])
         for name, tensor in tensors.items():
             if not loaded.context.set_tensor_address(name, tensor.data_ptr()):
                 raise RuntimeError(f"TensorRT could not bind {name}.")
