@@ -217,13 +217,16 @@ class ExportTensorRTPackage:
                 exported = None
                 try:
                     exported = materialize_unet(model, precision)
+                    comfy.model_management.unload_all_models()
+                    comfy.model_management.soft_empty_cache()
                     comfy.model_management.load_models_gpu([exported], force_patch_weights=True, force_full_load=True)
                     onnx = staging / "model.onnx"
                     onnx = _export_onnx(exported.model.diffusion_model, onnx, width, height, optimization_context_length, precision, batch_size)
                     comfy.model_management.unload_model_and_clones(exported)
                     exported = None
+                    comfy.model_management.unload_all_models()
                     gc.collect()
-                    torch.cuda.empty_cache()
+                    comfy.model_management.soft_empty_cache()
                     profile = {"min": _CONTEXT_MIN, "opt": optimization_context_length, "max": maximum_context_length}
                     requirements = _build_engine(onnx, candidate, workspace_mib, profile,
                                                  (batch_size, 4, height // 8, width // 8), builder_optimization_level, precision)
@@ -241,7 +244,7 @@ class ExportTensorRTPackage:
                     finally:
                         exported = None
                         gc.collect()
-                        torch.cuda.empty_cache()
+                        comfy.model_management.soft_empty_cache()
         return {"ui": {"text": [f"TensorRT package: {package}\nBuilt {precision} engine ({width}x{height}, batch_size={batch_size})."]}}
 
 

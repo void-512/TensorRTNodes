@@ -649,6 +649,44 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(events, ["load", "materialize", "offload", "copy"])
         self.assertEqual(exported.model.diffusion_model.weight.dtype, torch.float16)
 
+    def test_convert_unloads_all_models_before_export_and_build(self):
+        TEST_ROOT.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=TEST_ROOT) as temporary:
+            base = Path(temporary)
+            patcher = Mock()
+            events = []
+
+            def export_onnx(unet, output, *args):
+                events.append("export")
+                output.write_bytes(b"graph")
+                return output
+
+            def build(onnx, candidate, *args):
+                events.append("build")
+                candidate.write_bytes(b"engine")
+                return REQ
+
+            with patch.object(exporter, "_PACKAGE_ROOT", base / "packages"), \
+                 patch.object(exporter, "validate_precision"), \
+                 patch.object(exporter, "recover_chain", return_value=CHAIN), \
+                 patch.object(exporter, "capture_dtypes", return_value=SOURCE), \
+                 patch.object(exporter, "materialize_unet", side_effect=lambda *a: (events.append("materialize") or Mock())), \
+                 patch.object(exporter, "_export_onnx", side_effect=export_onnx), \
+                 patch.object(exporter, "_build_engine", side_effect=build), \
+                 patch.object(exporter.comfy.model_management, "unload_all_models", side_effect=lambda: events.append("unload_all")), \
+                 patch.object(exporter.comfy.model_management, "soft_empty_cache", side_effect=lambda: events.append("empty_cache")), \
+                 patch.object(exporter.comfy.model_management, "load_models_gpu", side_effect=lambda *a, **kw: events.append("load_exported")), \
+                 patch.object(exporter.comfy.model_management, "unload_model_and_clones", side_effect=lambda *a: events.append("unload_exported")):
+                exporter.ExportTensorRTPackage().convert(
+                    patcher, types.SimpleNamespace(patcher=patcher), types.SimpleNamespace(patcher=patcher),
+                    64, 64, 154, 77, 64, 0, package_name="pkg",
+                )
+            self.assertEqual(events, [
+                "materialize", "unload_all", "empty_cache", "load_exported",
+                "export", "unload_exported", "unload_all", "empty_cache",
+                "build", "empty_cache",
+            ])
+
     def test_patcher_accounts_for_engine_and_releases_it(self):
         class Engine(torch.nn.Module):
             def __init__(self, path):
