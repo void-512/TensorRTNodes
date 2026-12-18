@@ -81,14 +81,14 @@ def materialize_unet(model, precision):
     return exported
 
 
-def _export_onnx(unet, output, width, height, context_length, precision):
+def _export_onnx(unet, output, width, height, context_length, precision, batch_size=1):
     dtype = DTYPES[precision]
     device = next(unet.parameters()).device
     wrapper = _ExportUNet(unet).eval()
-    latent = torch.randn((1, 4, height // 8, width // 8), device=device, dtype=dtype)
-    timestep = torch.full((1,), 500.0, device=device, dtype=torch.float32)
-    context = torch.randn((1, context_length, 2048), device=device, dtype=dtype)
-    adm = torch.randn((1, 2816), device=device, dtype=dtype)
+    latent = torch.randn((batch_size, 4, height // 8, width // 8), device=device, dtype=dtype)
+    timestep = torch.full((batch_size,), 500.0, device=device, dtype=torch.float32)
+    context = torch.randn((batch_size, context_length, 2048), device=device, dtype=dtype)
+    adm = torch.randn((batch_size, 2816), device=device, dtype=dtype)
     torch.onnx.export(
         wrapper, (latent, timestep, context, adm), str(output),
         input_names=["latent", "timestep", "context", "adm"], output_names=["noise_pred"],
@@ -99,6 +99,9 @@ def _export_onnx(unet, output, width, height, context_length, precision):
 
 
 def _build_engine(onnx, engine, report, workspace_mib, context_profile, latent_shape, builder_optimization_level, precision):
+    if len(latent_shape) != 4 or type(latent_shape[0]) is not int or latent_shape[0] <= 0:
+        raise ManifestError(f"Invalid latent_shape for TensorRT build: {latent_shape!r}")
+    batch_size = latent_shape[0]
     trt = validate_precision(precision)
 
     class Logger(trt.ILogger):
@@ -129,7 +132,7 @@ def _build_engine(onnx, engine, report, workspace_mib, context_profile, latent_s
         config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
         # TensorRT 11 infers precision from the graph. Preserve default TF32 behavior.
         profile = builder.create_optimization_profile()
-        profile.set_shape("context", *[(1, context_profile[key], 2048) for key in ("min", "opt", "max")])
+        profile.set_shape("context", *[(batch_size, context_profile[key], 2048) for key in ("min", "opt", "max")])
         if config.add_optimization_profile(profile) < 0:
             raise ManifestError("TensorRT rejected the context optimization profile.")
         config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_mib * 1024 * 1024)
@@ -184,7 +187,8 @@ class ExportTensorRTPackage:
         }, "optional": {"precision": (list(PRECISIONS), {"default": "fp16"}),
                          "package_name": ("STRING", {"default": "", "tooltip": "Package folder; blank uses the checkpoint name. Use a separate folder for each LoRA chain."}),
                          "keep_intermediates_in_ram": ("BOOLEAN", {"default": False, "read_only": not ram_intermediates_available(), "tooltip": "Use RAM-backed /dev/shm for all build intermediates. Locked when shared memory is unavailable. Temporary contents are removed after success or failure."}),
-                         "intermediate_directory": ("STRING", {"default": str(_PACKAGE_ROOT / "tmp"), "tooltip": "Temporary disk storage; ignored and locked in RAM mode. Relative paths use the ComfyUI directory. All build files are removed after success or failure."})},
+                         "intermediate_directory": ("STRING", {"default": str(_PACKAGE_ROOT / "tmp"), "tooltip": "Temporary disk storage; ignored and locked in RAM mode. Relative paths use the ComfyUI directory. All build files are removed after success or failure."}),
+                         "batch_size": ("INT", {"default": 1, "min": 1, "max": 64, "step": 1, "tooltip": "Fixed batch size compiled into the TensorRT engine (e.g., 1 for B1 or 2 for single-image CFG)."})},
             "hidden": {"dynprompt": "DYNPROMPT", "unique_id": "UNIQUE_ID"}}
 
     RETURN_TYPES = ()
@@ -199,7 +203,7 @@ class ExportTensorRTPackage:
 
     def convert(self, model, clip, vae, width, height, maximum_context_length, optimization_context_length,
                 workspace_mib, builder_optimization_level, precision="fp16", dynprompt=None, unique_id=None, package_name="",
-                keep_intermediates_in_ram=False, intermediate_directory=""):
+                keep_intermediates_in_ram=False, intermediate_directory="", batch_size=1):
         validate_precision(precision)
         if width <= 0 or height <= 0 or width % 8 or height % 8:
             raise ManifestError("Width and height must be positive multiples of 8.")
@@ -207,6 +211,8 @@ class ExportTensorRTPackage:
             raise ManifestError("Context lengths must satisfy 77 <= optimization <= maximum.")
         if not 0 <= builder_optimization_level <= 5 or workspace_mib <= 0:
             raise ManifestError("Builder optimization must be 0-5 and workspace must be positive.")
+        if type(batch_size) is not int or batch_size <= 0:
+            raise ManifestError("Batch size must be a positive integer.")
         chain = capture_dtypes(recover_chain(dynprompt, unique_id), model, clip, vae)
         expected = Path(resolve_source("checkpoints", chain["base_model"])).resolve()
         for patcher in (model, clip.patcher, vae.patcher):
@@ -242,14 +248,14 @@ class ExportTensorRTPackage:
                     exported = materialize_unet(model, precision)
                     comfy.model_management.load_models_gpu([exported], force_patch_weights=True, force_full_load=True)
                     onnx = staging / "model.onnx"
-                    onnx = _export_onnx(exported.model.diffusion_model, onnx, width, height, optimization_context_length, precision)
+                    onnx = _export_onnx(exported.model.diffusion_model, onnx, width, height, optimization_context_length, precision, batch_size)
                     comfy.model_management.unload_model_and_clones(exported)
                     exported = None
                     gc.collect()
                     torch.cuda.empty_cache()
                     profile = {"min": _CONTEXT_MIN, "opt": optimization_context_length, "max": maximum_context_length}
                     result = _build_engine(onnx, candidate, report, workspace_mib, profile,
-                                           (1, 4, height // 8, width // 8), builder_optimization_level, precision)
+                                           (batch_size, 4, height // 8, width // 8), builder_optimization_level, precision)
                     publication = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".publish-", dir=root)))
                     output = publication / candidate.name
                     shutil.move(str(candidate), str(output))
@@ -269,7 +275,7 @@ class ExportTensorRTPackage:
                         gc.collect()
                         torch.cuda.empty_cache()
         types = result["engine_tensor_types"]
-        return {"ui": {"text": [f"TensorRT package: {package}\nRequested {precision}; engine tensor types after fusion: {types}"]}}
+        return {"ui": {"text": [f"TensorRT package: {package}\nRequested {precision} (batch_size={batch_size}); engine tensor types after fusion: {types}"]}}
 
 
 NODE_CLASS_MAPPINGS = {"ExportTensorRTPackage": ExportTensorRTPackage}

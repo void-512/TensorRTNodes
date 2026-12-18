@@ -1,4 +1,5 @@
 """Run with ComfyUI's Python: python custom_nodes/TensorRTNodes/tests/test_regressions.py."""
+import contextlib
 import copy
 import importlib
 import json
@@ -578,6 +579,9 @@ class PrecisionTests(unittest.TestCase):
         options = exporter.ExportTensorRTPackage.INPUT_TYPES()["optional"]
         self.assertFalse(options["keep_intermediates_in_ram"][1]["default"])
         self.assertEqual(Path(options["intermediate_directory"][1]["default"]), exporter._PACKAGE_ROOT / "tmp")
+        self.assertEqual(options["batch_size"][0], "INT")
+        self.assertEqual(options["batch_size"][1]["default"], 1)
+        self.assertEqual(options["batch_size"][1]["min"], 1)
 
     def test_ram_control_is_locked_when_shared_memory_is_unavailable(self):
         TEST_ROOT.mkdir(parents=True, exist_ok=True)
@@ -735,6 +739,160 @@ class MemoryTests(unittest.TestCase):
             self.assertEqual(patcher.partially_unload(torch.device("cpu"), 256), 512)
             self.assertEqual(clone.loaded_size(), 0)
             del clone, patcher
+
+
+class BatchSizeTests(unittest.TestCase):
+    def test_convert_forwards_batch_size_to_export_and_build(self):
+        TEST_ROOT.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=TEST_ROOT) as temporary:
+            base = Path(temporary)
+            checkpoint = base / "base.safetensors"
+            patcher = Mock(cached_patcher_init=(None, (str(checkpoint),)))
+            exported = Mock()
+            observed = {}
+
+            def export_onnx(unet, output, width, height, context_length, precision, batch_size=1):
+                observed["export_batch"] = batch_size
+                output.write_bytes(b"graph")
+                return output
+
+            def build(onnx, candidate, report, workspace_mib, context_profile, latent_shape, level, precision):
+                observed["build_latent_shape"] = latent_shape
+                candidate.write_bytes(b"engine")
+                report.write_text("{}")
+                return {"requirements": REQ, "engine_tensor_types": {"Half": 1}}
+
+            with patch.object(exporter, "_PACKAGE_ROOT", base / "packages"), \
+                 patch.object(exporter, "validate_precision"), \
+                 patch.object(exporter, "recover_chain", return_value=CHAIN), \
+                 patch.object(exporter, "capture_dtypes", return_value=SOURCE), \
+                 patch.object(exporter, "resolve_source", return_value=str(checkpoint)), \
+                 patch.object(exporter, "materialize_unet", return_value=exported), \
+                 patch.object(exporter, "_export_onnx", side_effect=export_onnx), \
+                 patch.object(exporter, "_build_engine", side_effect=build), \
+                 patch.object(exporter.comfy.model_management, "load_models_gpu"), \
+                 patch.object(exporter.comfy.model_management, "unload_model_and_clones"), \
+                 patch.object(torch.cuda, "empty_cache"):
+                ui = exporter.ExportTensorRTPackage().convert(
+                    patcher, types.SimpleNamespace(patcher=patcher), types.SimpleNamespace(patcher=patcher),
+                    1024, 1536, 462, 308, 1024, 3, package_name="pkg", batch_size=2,
+                )
+            self.assertEqual(observed["export_batch"], 2)
+            self.assertEqual(observed["build_latent_shape"], (2, 4, 192, 128))
+            self.assertIn("batch_size=2", ui["ui"]["text"][0])
+
+    def test_convert_rejects_invalid_batch_size(self):
+        checkpoint = Path("base.safetensors")
+        patcher = Mock(cached_patcher_init=(None, (str(checkpoint),)))
+        for invalid in (0, -1, True, 1.5):
+            with self.subTest(batch_size=invalid), \
+                 patch.object(exporter, "validate_precision"), \
+                 patch.object(exporter, "materialize_unet") as materialize, \
+                 self.assertRaisesRegex(manifest.ManifestError, "Batch size"):
+                exporter.ExportTensorRTPackage().convert(
+                    patcher, types.SimpleNamespace(patcher=patcher), types.SimpleNamespace(patcher=patcher),
+                    1024, 1024, 154, 77, 256, 0, batch_size=invalid,
+                )
+            materialize.assert_not_called()
+
+    def test_validate_interface_batch_size_checks(self):
+        runtime = importlib.import_module("trtnodes.runtime")
+        trt = types.SimpleNamespace(
+            DataType=types.SimpleNamespace(FLOAT="f32", HALF="f16", BF16="bf16", INT32="i32", INT64="i64"),
+            TensorIOMode=types.SimpleNamespace(INPUT="in", OUTPUT="out"),
+            TensorLocation=types.SimpleNamespace(DEVICE="dev"),
+            TensorFormat=types.SimpleNamespace(LINEAR="lin"),
+        )
+
+        def make_engine(latent_batch=2, timestep_batch=2, context_batch=2, adm_batch=2, out_batch=2, profile_batch=2):
+            shapes = {
+                "latent": (latent_batch, 4, 8, 8),
+                "timestep": (timestep_batch,),
+                "context": (context_batch, -1, 2048),
+                "adm": (adm_batch, 2816),
+                "noise_pred": (out_batch, 4, 8, 8),
+            }
+            names = list(shapes)
+
+            class StubEngine:
+                num_io_tensors = len(names)
+                num_optimization_profiles = 1
+
+                def get_tensor_name(self, idx):
+                    return names[idx]
+
+                def get_tensor_shape(self, name):
+                    return shapes[name]
+
+                def get_tensor_mode(self, name):
+                    return trt.TensorIOMode.OUTPUT if name == "noise_pred" else trt.TensorIOMode.INPUT
+
+                def get_tensor_location(self, name):
+                    return trt.TensorLocation.DEVICE
+
+                def get_tensor_format(self, name):
+                    return trt.TensorFormat.LINEAR
+
+                def get_tensor_dtype(self, name):
+                    return trt.DataType.HALF
+
+                def get_tensor_profile_shape(self, name, profile_idx):
+                    return [(profile_batch, 77, 2048), (profile_batch, 154, 2048), (profile_batch, 308, 2048)]
+
+            return StubEngine()
+
+        self.assertEqual(runtime.validate_interface(make_engine(), trt, (2, 4, 8, 8)), (77, 154, 308))
+        self.assertEqual(runtime.validate_interface(make_engine(), trt, (None, 4, 8, 8)), (77, 154, 308))
+
+        with self.assertRaisesRegex(manifest.ManifestError, "Invalid TensorRT interface for latent"):
+            runtime.validate_interface(make_engine(), trt, (1, 4, 8, 8))
+        for field in ("timestep_batch", "context_batch", "adm_batch", "out_batch"):
+            with self.subTest(mismatch=field), self.assertRaisesRegex(manifest.ManifestError, "Invalid TensorRT interface"):
+                runtime.validate_interface(make_engine(**{field: 1}), trt, (None, 4, 8, 8))
+        with self.assertRaisesRegex(manifest.ManifestError, "dynamic context profile"):
+            runtime.validate_interface(make_engine(profile_batch=1), trt, (None, 4, 8, 8))
+        for bad_batch in (-1, 0):
+            with self.subTest(bad_batch=bad_batch), self.assertRaisesRegex(manifest.ManifestError, "Invalid TensorRT interface for latent"):
+                runtime.validate_interface(make_engine(latent_batch=bad_batch), trt, (None, 4, 8, 8))
+
+    def test_runtime_batch_adaptation_and_validation(self):
+        runtime = importlib.import_module("trtnodes.runtime")
+        unet = runtime.TensorRTUNet.__new__(runtime.TensorRTUNet)
+        torch.nn.Module.__init__(unet)
+        unet.device = torch.device("cpu")
+        unet._lock = contextlib.nullcontext()
+
+        for engine_batch in (1, 2, 3, 4):
+            loaded = types.SimpleNamespace(batch_size=engine_batch)
+            for batch in (1, 2, 3, 4, 5):
+                calls = []
+                x = torch.arange(batch * 4 * 2 * 2, dtype=torch.float32).reshape(batch, 4, 2, 2)
+                timesteps = torch.arange(batch, dtype=torch.float32) + 10.0
+                context = torch.arange(batch * 3 * 2048, dtype=torch.float32).reshape(batch, 3, 2048) * 0.001
+                adm = torch.arange(batch * 2816, dtype=torch.float32).reshape(batch, 2816) * 0.001
+
+                def fake_execute(spec, eng, bx, bt, bc, by):
+                    calls.append(tuple(bx.shape))
+                    self.assertEqual(bx.shape[0], engine_batch)
+                    self.assertEqual(bt.shape[0], engine_batch)
+                    self.assertEqual(bc.shape[0], engine_batch)
+                    self.assertEqual(by.shape[0], engine_batch)
+                    return bx + bt.reshape(-1, 1, 1, 1) + bc.mean((1, 2)).reshape(-1, 1, 1, 1) + by.mean(1).reshape(-1, 1, 1, 1)
+
+                expected = x + timesteps.reshape(-1, 1, 1, 1) + context.mean((1, 2)).reshape(-1, 1, 1, 1) + adm.mean(1).reshape(-1, 1, 1, 1)
+                with self.subTest(engine_batch=engine_batch, batch=batch), \
+                     patch.object(unet, "_spec_for", return_value="spec"), \
+                     patch.object(unet, "_engine_for", return_value=loaded), \
+                     patch.object(unet, "_execute", side_effect=fake_execute), \
+                     patch.object(runtime.torch.cuda, "device", return_value=contextlib.nullcontext()):
+                    out = unet.forward(x, timesteps, context=context, y=adm)
+                expected_calls = (batch + engine_batch - 1) // engine_batch
+                self.assertEqual(len(calls), expected_calls)
+                self.assertEqual(tuple(out.shape), tuple(x.shape))
+                torch.testing.assert_close(out, expected)
+
+        with self.assertRaisesRegex(RuntimeError, "matching positive batch sizes"):
+            unet.forward(torch.randn(2, 4, 2, 2), torch.randn(1), context=torch.randn(2, 3, 2048), y=torch.randn(2, 2816))
 
 
 if __name__ == "__main__":

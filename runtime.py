@@ -22,10 +22,22 @@ def torch_dtype(trt, dtype):
 
 
 def validate_interface(engine, trt, latent_shape):
+    if len(latent_shape) != 4:
+        raise ManifestError(f"Invalid latent shape: {latent_shape!r}.")
     names = {engine.get_tensor_name(i) for i in range(engine.num_io_tensors)}
     if names != IO_NAMES or engine.num_optimization_profiles != 1:
         raise ManifestError(f"Expected one SDXL profile and I/O {sorted(IO_NAMES)}, got {sorted(names)}.")
-    shapes = {"latent": latent_shape, "timestep": (1,), "context": (1, -1, 2048), "adm": (1, 2816), "noise_pred": latent_shape}
+    if latent_shape[0] is None:
+        actual_latent = tuple(engine.get_tensor_shape("latent"))
+        if len(actual_latent) != 4 or actual_latent[0] <= 0:
+            raise ManifestError(f"Invalid TensorRT interface for latent: {actual_latent}.")
+        batch_size = int(actual_latent[0])
+    else:
+        if type(latent_shape[0]) is not int or latent_shape[0] <= 0:
+            raise ManifestError(f"Invalid latent batch size: {latent_shape[0]!r}.")
+        batch_size = latent_shape[0]
+    expected_latent = (batch_size, *latent_shape[1:])
+    shapes = {"latent": expected_latent, "timestep": (batch_size,), "context": (batch_size, -1, 2048), "adm": (batch_size, 2816), "noise_pred": expected_latent}
     for name, shape in shapes.items():
         mode = trt.TensorIOMode.OUTPUT if name == "noise_pred" else trt.TensorIOMode.INPUT
         if tuple(engine.get_tensor_shape(name)) != shape or engine.get_tensor_mode(name) != mode:
@@ -35,9 +47,16 @@ def validate_interface(engine, trt, latent_shape):
         if torch_dtype(trt, engine.get_tensor_dtype(name)) not in (torch.float32, torch.float16, torch.bfloat16):
             raise ManifestError(f"TensorRT {name} must expose floating-point I/O.")
     profile = engine.get_tensor_profile_shape("context", 0)
-    if len(profile) != 3 or any(tuple(v)[::2] != (1, 2048) or v[1] <= 0 for v in profile):
+    if len(profile) != 3 or any(tuple(v)[::2] != (batch_size, 2048) or v[1] <= 0 for v in profile):
         raise ManifestError("Invalid TensorRT dynamic context profile.")
     return tuple(int(v[1]) for v in profile)
+
+
+def _pad_batch(tensor, batch_size):
+    pad = batch_size - tensor.shape[0]
+    if pad <= 0:
+        return tensor
+    return torch.cat([tensor, tensor[-1:].expand(pad, *tensor.shape[1:])], dim=0)
 
 
 @dataclass
@@ -45,6 +64,7 @@ class _LoadedEngine:
     engine: object
     context: object
     profile: tuple[int, int, int]
+    batch_size: int = 1
 
 
 class TensorRTUNet(torch.nn.Module):
@@ -120,12 +140,13 @@ class TensorRTUNet(torch.nn.Module):
             raise RuntimeError(f"TensorRT failed to deserialize engine: {spec.path.name}")
         context = None
         try:
-            profile = validate_interface(engine, self._trt, spec.latent_shape)
+            profile = validate_interface(engine, self._trt, (None, *spec.latent_shape[1:]))
             context = engine.create_execution_context()
             if context is None:
                 raise RuntimeError(f"TensorRT failed to create an execution context: {spec.path.name}")
+            batch_size = int(engine.get_tensor_shape("latent")[0])
             completion = torch.cuda.Event()
-            self._loaded = _LoadedEngine(engine, context, profile)
+            self._loaded = _LoadedEngine(engine, context, profile, batch_size)
             self._completion = completion
         finally:
             context = engine = None
@@ -150,8 +171,7 @@ class TensorRTUNet(torch.nn.Module):
             self._release_active_engine()
             self._runtime = None
 
-    def _execute(self, spec, x, timesteps, context, y):
-        loaded = self._engine_for(spec)
+    def _execute(self, spec, loaded, x, timesteps, context, y):
         stream = torch.cuda.current_stream(x.device)
         if self._stream is not None and self._stream != stream.cuda_stream:
             self._completion.synchronize()
@@ -180,14 +200,41 @@ class TensorRTUNet(torch.nn.Module):
             raise RuntimeError("TensorRT SDXL engines do not support ControlNet.")
         if x.device != self.device or context is None or y is None:
             raise RuntimeError(f"TensorRT requires latent on {self.device}, context, and SDXL ADM conditioning.")
+        if x.ndim != 4 or x.shape[0] <= 0 or any(t.ndim < 1 or t.shape[0] != x.shape[0] for t in (timesteps, context, y)):
+            raise RuntimeError(
+                f"TensorRT requires matching positive batch sizes for latent {tuple(x.shape)}, "
+                f"timestep {tuple(timesteps.shape)}, context {tuple(context.shape)}, and adm {tuple(y.shape)}."
+            )
         with self._lock, torch.cuda.device(self.device):
             spec = self._spec_for(x)
-            if x.shape[0] == 1:
-                return self._execute(spec, x, timesteps, context, y)
-            return torch.cat([
-                self._execute(spec, x[i:i + 1], timesteps[i:i + 1], context[i:i + 1], y[i:i + 1])
-                for i in range(x.shape[0])
-            ], dim=0)
+            loaded = self._engine_for(spec)
+            engine_batch = loaded.batch_size
+            batch = x.shape[0]
+            if batch == engine_batch:
+                return self._execute(spec, loaded, x, timesteps, context, y)
+            if batch < engine_batch:
+                return self._execute(
+                    spec,
+                    loaded,
+                    _pad_batch(x, engine_batch),
+                    _pad_batch(timesteps, engine_batch),
+                    _pad_batch(context, engine_batch),
+                    _pad_batch(y, engine_batch),
+                )[:batch].clone()
+            outputs = []
+            for start in range(0, batch, engine_batch):
+                end = min(start + engine_batch, batch)
+                count = end - start
+                chunk = self._execute(
+                    spec,
+                    loaded,
+                    _pad_batch(x[start:end], engine_batch),
+                    _pad_batch(timesteps[start:end], engine_batch),
+                    _pad_batch(context[start:end], engine_batch),
+                    _pad_batch(y[start:end], engine_batch),
+                )
+                outputs.append(chunk if count == engine_batch else chunk[:count])
+            return torch.cat(outputs, dim=0)
 
 
 class TensorRTModelPatcher(comfy.model_patcher.ModelPatcher):

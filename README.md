@@ -1,6 +1,6 @@
 # TensorRT Nodes
 
-TensorRT 11.x, CUDA-enabled PyTorch, and ONNX are required. Supports base SDXL UNets, including Illustrious checkpoints, fixed image resolutions, dynamic context lengths, and independent B1 execution of larger batches. ControlNet and model merges are unsupported.
+TensorRT 11.x, CUDA-enabled PyTorch, and ONNX are required. Supports base SDXL UNets, including Illustrious checkpoints, fixed image resolutions, dynamic context lengths, configurable compiled batch sizes (default `1`), and automatic chunked/padded execution for other runtime batch sizes. ControlNet and model merges are unsupported.
 
 Connect native **Load Checkpoint** (`CheckpointLoaderSimple`) and sequential **Load LoRA** nodes to **Export TensorRT Package (Fused Model)**. Supply matching MODEL/CLIP outputs and the checkpoint's VAE. Model-only LoRA loaders and zero, negative, fractional, repeated, and asymmetric MODEL/CLIP strengths are supported.
 
@@ -24,7 +24,7 @@ Patched weights are materialized through ComfyUI's state-dict API into a separat
 
 Temporary contents are removed after success, failure or cancellation in both modes. No intermediate checkpoints, build reports or failure diagnostic files are retained; errors appear in the normal execution error. Failed-export tracebacks release private model references as well. Final engine publication and rollback use a short-lived transaction on the output filesystem for atomic replacement. Package locks live beside packages under `models/tensorrt/.locks`. Normal exports do not use `dev_temp`; it is reserved for tests and diagnostics.
 
-`package_name` selects a folder under `models/tensorrt`; blank uses the checkpoint stem. Choose a separate folder for each different checkpoint/LoRA chain. Existing sources are compared directly, including LoRA order, both strengths, and source loading dtypes; a mismatch is rejected. Precision, resolution, and context profile do not change source identity.
+`package_name` selects a folder under `models/tensorrt`; blank uses the checkpoint stem. Choose a separate folder for each different checkpoint/LoRA chain. Existing sources are compared directly, including LoRA order, both strengths, and source loading dtypes; a mismatch is rejected. Precision, batch size, resolution, and context profile do not change source identity.
 
 ```text
 models/tensorrt/selected_model/
@@ -34,7 +34,7 @@ models/tensorrt/selected_model/
     selected_model_1024x1536.engine
 ```
 
-Engine filenames use the sanitized checkpoint stem and image dimensions only. Rebuilding a resolution replaces its engine and manifest entry regardless of precision or context limits. Different resolutions coexist. Publication uses package locks, staged replacement, and rollback on replacement failure. An interrupted process can leave a lock; the error identifies its path. Remove it only after that process has exited.
+Engine filenames use the sanitized checkpoint stem and image dimensions only. Rebuilding a resolution replaces its engine and manifest entry regardless of precision, batch size, or context limits. Different resolutions coexist. Publication uses package locks, staged replacement, and rollback on replacement failure. An interrupted process can leave a lock; the error identifies its path. Remove it only after that process has exited.
 
 Example manifest:
 

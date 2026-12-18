@@ -142,6 +142,49 @@ class EngineTests(unittest.TestCase):
                 if runtime is not None:
                     runtime.release()
 
+    def test_configurable_batch_size_build_and_execution(self):
+        torch.set_grad_enabled(False)
+        torch.set_num_threads(4)
+        torch.manual_seed(913)
+        trt = support.exporter.validate_precision("fp16")
+        support.TEST_ROOT.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=support.TEST_ROOT) as temporary:
+            root = Path(temporary)
+            model = SmallUNet().cuda().half()
+            candidate = root / "candidate.engine"
+            onnx = support.exporter._export_onnx(model, root / "batch2.onnx", 64, 64, 77, "fp16", batch_size=2)
+            report = support.exporter._build_engine(onnx, candidate, root / "build.json", 64,
+                {"min": 77, "opt": 77, "max": 154}, (2, 4, 8, 8), 0, "fp16")
+
+            logger = trt.Logger(trt.Logger.ERROR)
+            runtime_trt = trt.Runtime(logger)
+            built = runtime_trt.deserialize_cuda_engine(candidate.read_bytes())
+            try:
+                with self.assertRaisesRegex(support.manifest.ManifestError, "Invalid TensorRT interface for latent"):
+                    support.exporter.validate_interface(built, trt, (1, 4, 8, 8))
+            finally:
+                built = None
+                runtime_trt = None
+
+            support.manifest.publish_engine(root / "package", support.SOURCE, candidate, (64, 64),
+                                            "fp16", report["requirements"], root)
+            runtime = TensorRTUNet(support.manifest.load_manifest(root / "package"))
+            try:
+                for batch in (1, 2, 3, 4):
+                    with self.subTest(batch=batch):
+                        x = torch.randn(batch, 4, 8, 8, device="cuda")
+                        timestep = torch.linspace(200.0, 800.0, batch, device="cuda")
+                        context = torch.randn(batch, 100, 2048, device="cuda")
+                        adm = torch.randn(batch, 2816, device="cuda")
+                        result = runtime(x, timestep, context=context, y=adm)
+                        self.assertEqual(runtime._loaded.batch_size, 2)
+                        expected = model(x.half(), timestep, context.half(), adm.half(), {}).float()
+                        self.assertEqual(result.shape, x.shape)
+                        self.assertEqual(result.dtype, x.dtype)
+                        torch.testing.assert_close(result, expected, rtol=0.04, atol=0.03)
+            finally:
+                runtime.release()
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]], verbosity=2)
