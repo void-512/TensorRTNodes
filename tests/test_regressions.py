@@ -868,6 +868,33 @@ class BatchSizeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "matching positive batch sizes"):
             unet.forward(torch.randn(2, 4, 2, 2), torch.randn(1), context=torch.randn(2, 3, 2048), y=torch.randn(2, 2816))
 
+    def test_progress_monitor_reports_monotonic_progress_and_cancels(self):
+        class BaseMonitor:
+            pass
+
+        stub_trt = types.SimpleNamespace(IProgressMonitor=BaseMonitor)
+        updates = []
+        bar = types.SimpleNamespace(update_absolute=lambda value, total: updates.append((value, total)))
+        monitor = exporter._make_progress_monitor(stub_trt, bar)
+        with patch.object(exporter.comfy.model_management, "processing_interrupted", return_value=False):
+            monitor.phase_start("root", None, 2)
+            monitor.phase_start("child", "root", 4)
+            for step in range(4):
+                self.assertTrue(monitor.step_complete("child", step))
+            monitor.phase_finish("child")
+            self.assertTrue(monitor.step_complete("root", 0))
+            self.assertTrue(monitor.step_complete("root", 1))
+            monitor.phase_finish("root")
+        self.assertFalse(monitor.cancelled)
+        self.assertEqual([v for v, _ in updates], sorted(v for v, _ in updates))
+        self.assertEqual(updates[-1], (100, 100))
+
+        cancel_monitor = exporter._make_progress_monitor(stub_trt, bar)
+        with patch.object(exporter.comfy.model_management, "processing_interrupted", return_value=True):
+            cancel_monitor.phase_start("root", None, 2)
+            self.assertFalse(cancel_monitor.step_complete("root", 0))
+        self.assertTrue(cancel_monitor.cancelled)
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]], verbosity=2)

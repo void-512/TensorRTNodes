@@ -180,6 +180,19 @@ class EngineTests(unittest.TestCase):
             finally:
                 runtime.release()
 
+    def test_build_cancellation_raises_interrupt_and_writes_no_engine(self):
+        torch.set_grad_enabled(False)
+        support.TEST_ROOT.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=support.TEST_ROOT) as temporary:
+            root = Path(temporary)
+            model = SmallUNet().cuda().half()
+            onnx = support.exporter._export_onnx(model, root / "cancel.onnx", 64, 64, 77, "fp16")
+            candidate = root / "candidate.engine"
+            with patch.object(support.exporter.comfy.model_management, "processing_interrupted", return_value=True), \
+                 self.assertRaises(support.exporter.comfy.model_management.InterruptProcessingException):
+                support.exporter._build_engine(onnx, candidate, 64, {"min": 77, "opt": 77, "max": 154}, (1, 4, 8, 8), 0, "fp16")
+            self.assertFalse(candidate.exists())
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]], verbosity=2)

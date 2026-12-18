@@ -13,6 +13,7 @@ import torch
 import comfy.model_management
 import comfy.sd
 import comfy.supported_models
+import comfy.utils
 from comfy.ldm.modules.attention import attention_pytorch
 
 from .manifest import PRECISIONS, ManifestError, engine_name, package_lock, package_name as default_package_name, publish_engine, read_manifest, source_name
@@ -101,6 +102,56 @@ def _export_onnx(unet, output, width, height, context_length, precision, batch_s
     return output
 
 
+def _make_progress_monitor(trt, progress_bar=None):
+    class ProgressMonitor(trt.IProgressMonitor):
+        def __init__(self):
+            super().__init__()
+            self.cancelled = False
+            self._phases = {}
+            self._percent = 0
+
+        def _report(self, percent):
+            percent = max(self._percent, min(100, int(percent)))
+            if percent > self._percent:
+                self._percent = percent
+                if progress_bar is not None:
+                    progress_bar.update_absolute(percent, 100)
+
+        def _fraction(self, phase_name):
+            chain = []
+            current = phase_name
+            seen = set()
+            while current in self._phases and current not in seen:
+                seen.add(current)
+                parent, total, done = self._phases[current]
+                chain.append((total, done))
+                current = parent
+            value = 0.0
+            for total, done in chain:
+                value = (done + value) / total
+            return value
+
+        def phase_start(self, phase_name, parent_phase, num_steps):
+            self._phases[phase_name] = [parent_phase, max(int(num_steps), 1), 0]
+
+        def step_complete(self, phase_name, step):
+            if comfy.model_management.processing_interrupted():
+                self.cancelled = True
+                return False
+            entry = self._phases.get(phase_name)
+            if entry is not None:
+                entry[2] = min(entry[1], max(entry[2], int(step) + 1))
+                self._report(min(99, int(self._fraction(phase_name) * 100)))
+            return True
+
+        def phase_finish(self, phase_name):
+            entry = self._phases.pop(phase_name, None)
+            if entry is not None and entry[0] is None:
+                self._report(100)
+
+    return ProgressMonitor()
+
+
 def _build_engine(onnx, engine, workspace_mib, context_profile, latent_shape, builder_optimization_level, precision):
     if len(latent_shape) != 4 or type(latent_shape[0]) is not int or latent_shape[0] <= 0:
         raise ManifestError(f"Invalid latent_shape for TensorRT build: {latent_shape!r}")
@@ -116,7 +167,7 @@ def _build_engine(onnx, engine, workspace_mib, context_profile, latent_shape, bu
             self.messages.append(f"{severity}: {message}")
 
     logger = Logger()
-    builder = network = parser = config = profile = serialized = None
+    builder = network = parser = config = profile = monitor = serialized = None
     try:
         builder = trt.Builder(logger)
         network = builder.create_network(0)
@@ -127,6 +178,8 @@ def _build_engine(onnx, engine, workspace_mib, context_profile, latent_shape, bu
         config = builder.create_builder_config()
         config.builder_optimization_level = builder_optimization_level
         config.profiling_verbosity = trt.ProfilingVerbosity.NONE
+        monitor = _make_progress_monitor(trt, comfy.utils.ProgressBar(100))
+        config.progress_monitor = monitor
         # TensorRT 11 infers precision from the graph. Preserve default TF32 behavior.
         profile = builder.create_optimization_profile()
         profile.set_shape("context", *[(batch_size, context_profile[key], 2048) for key in ("min", "opt", "max")])
@@ -134,6 +187,8 @@ def _build_engine(onnx, engine, workspace_mib, context_profile, latent_shape, bu
             raise ManifestError("TensorRT rejected the context optimization profile.")
         config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_mib * 1024 * 1024)
         serialized = builder.build_serialized_network(network, config)
+        if monitor.cancelled:
+            raise comfy.model_management.InterruptProcessingException()
         if serialized is None:
             raise ManifestError(f"TensorRT {precision} compilation failed:\n" + "\n".join(logger.messages[-30:]))
         with engine.open("wb") as handle:
@@ -145,7 +200,7 @@ def _build_engine(onnx, engine, workspace_mib, context_profile, latent_shape, bu
         }
     finally:
         # Tracebacks retain locals on failure; release TensorRT owners before staging cleanup.
-        parser = network = config = profile = builder = serialized = None
+        parser = network = config = profile = monitor = builder = serialized = None
 
 
 class ExportTensorRTPackage:
@@ -227,6 +282,7 @@ class ExportTensorRTPackage:
                     comfy.model_management.unload_all_models()
                     gc.collect()
                     comfy.model_management.soft_empty_cache()
+                    comfy.model_management.throw_exception_if_processing_interrupted()
                     profile = {"min": _CONTEXT_MIN, "opt": optimization_context_length, "max": maximum_context_length}
                     requirements = _build_engine(onnx, candidate, workspace_mib, profile,
                                                  (batch_size, 4, height // 8, width // 8), builder_optimization_level, precision)
