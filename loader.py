@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
+import types
 
 import torch
 import folder_paths
@@ -44,6 +46,33 @@ def _resolve_package(name):
     raise ManifestError(f"TensorRT package not found: {name}")
 
 
+def _memory_required(self, input_shape, cond_shapes={}):
+    total = 4 * math.prod(input_shape) * 4
+    for shapes in (cond_shapes or {}).values():
+        for shape in shapes:
+            total += math.prod(shape) * 4
+    loaded = self.diffusion_model._loaded
+    if loaded is None:
+        return total
+    engine = loaded.engine
+    # Execution-context workspace (device_memory_size_v2) is pre-allocated in create_execution_context().
+    for i in range(engine.num_io_tensors):
+        name = engine.get_tensor_name(i)
+        shape = tuple(engine.get_tensor_shape(name))
+        if any(dim < 0 for dim in shape):
+            if name in ("latent", "noise_pred"):
+                shape = tuple(input_shape[idx] if dim < 0 else dim for idx, dim in enumerate(shape))
+            else:
+                max_shape = tuple(engine.get_tensor_profile_shape(name, 0)[2])
+                shape = tuple(
+                    (input_shape[0] if idx == 0 else max_shape[idx]) if dim < 0 else dim
+                    for idx, dim in enumerate(shape)
+                )
+        dtype = loaded.dtypes.get(name)
+        total += math.prod(shape) * (dtype.itemsize if dtype is not None else 4)
+    return total
+
+
 class LoadTensorRTEngine:
     @classmethod
     def INPUT_TYPES(cls):
@@ -75,6 +104,7 @@ class LoadTensorRTEngine:
         config.set_inference_dtype(torch.float32, None)
         base = config.get_model(state, prefix, device=comfy.model_management.unet_offload_device())
         base.diffusion_model = unet
+        base.memory_required = types.MethodType(_memory_required, base)
         model = TensorRTModelPatcher(base, load_device=unet.device, offload_device=comfy.model_management.unet_offload_device())
         model.add_callback(comfy.patcher_extension.CallbacksMP.ON_DETACH, lambda patcher, unpatch_all: unet.release())
         _, clip, _, _ = comfy.sd.load_state_dict_guess_config(
