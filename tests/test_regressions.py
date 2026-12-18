@@ -730,8 +730,9 @@ class BatchSizeTests(unittest.TestCase):
                 output.write_bytes(b"graph")
                 return output
 
-            def build(onnx, candidate, workspace_mib, context_profile, latent_shape, level, precision):
+            def build(onnx, candidate, workspace_mib, context_profile, latent_shape, level, precision, timing_cache_dir=None):
                 observed["build_latent_shape"] = latent_shape
+                observed["timing_cache_dir"] = timing_cache_dir
                 candidate.write_bytes(b"engine")
                 return REQ
 
@@ -751,6 +752,7 @@ class BatchSizeTests(unittest.TestCase):
                 )
             self.assertEqual(observed["export_batch"], 2)
             self.assertEqual(observed["build_latent_shape"], (2, 4, 192, 128))
+            self.assertEqual(observed["timing_cache_dir"], base / "packages" / ".timing_cache")
             self.assertIn("batch_size=2", ui["ui"]["text"][0])
 
     def test_convert_rejects_invalid_batch_size(self):
@@ -894,6 +896,42 @@ class BatchSizeTests(unittest.TestCase):
             cancel_monitor.phase_start("root", None, 2)
             self.assertFalse(cancel_monitor.step_complete("root", 0))
         self.assertTrue(cancel_monitor.cancelled)
+
+    def test_timing_cache_load_fallback_and_atomic_save(self):
+        TEST_ROOT.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=TEST_ROOT) as temporary:
+            cache_dir = Path(temporary) / ".timing_cache"
+            with patch.object(torch.cuda, "get_device_capability", return_value=(8, 9)), \
+                 patch.object(torch.cuda, "get_device_name", return_value="RTX 4060 Laptop"):
+                cache_path = exporter._timing_cache_path(cache_dir, "11.2.1.2", 1024, 3)
+            self.assertEqual(cache_path.parent, cache_dir)
+            self.assertIn("sm89", cache_path.name)
+            self.assertIn("ws1024_opt3", cache_path.name)
+
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_bytes(b"corrupt")
+            received = []
+
+            class StubConfig:
+                def create_timing_cache(self, data):
+                    received.append(data)
+                    if data == b"corrupt":
+                        raise RuntimeError("bad cache")
+                    return types.SimpleNamespace(serialize=lambda: b"serialized-cache")
+
+                def set_timing_cache(self, cache, ignore_mismatch):
+                    self.cache = cache
+                    return True
+
+                def get_timing_cache(self):
+                    return self.cache
+
+            config = StubConfig()
+            exporter._load_timing_cache(config, cache_path)
+            self.assertEqual(received, [b"corrupt", b""])
+            exporter._save_timing_cache(config, cache_path)
+            self.assertEqual(cache_path.read_bytes(), b"serialized-cache")
+            self.assertEqual(list(cache_dir.glob(".timing-*")), [])
 
 
 if __name__ == "__main__":

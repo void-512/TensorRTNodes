@@ -5,6 +5,7 @@ from contextlib import ExitStack
 import gc
 import os
 from pathlib import Path
+import re
 import tempfile
 import traceback
 
@@ -152,7 +153,51 @@ def _make_progress_monitor(trt, progress_bar=None):
     return ProgressMonitor()
 
 
-def _build_engine(onnx, engine, workspace_mib, context_profile, latent_shape, builder_optimization_level, precision):
+def _timing_cache_path(cache_dir, trt_version, workspace_mib, builder_optimization_level):
+    major, minor = torch.cuda.get_device_capability()
+    gpu = re.sub(r"[^a-zA-Z0-9_.-]+", "_", torch.cuda.get_device_name()).strip("._")[:60] or "gpu"
+    cuda = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(torch.version.cuda or "unknown"))
+    trt_tag = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(trt_version))
+    return Path(cache_dir) / f"{gpu}_sm{major}{minor}_cu{cuda}_trt{trt_tag}_ws{workspace_mib}_opt{builder_optimization_level}.cache"
+
+
+def _load_timing_cache(config, cache_path):
+    data = b""
+    if cache_path.is_file():
+        try:
+            data = cache_path.read_bytes()
+        except OSError:
+            data = b""
+    try:
+        cache = config.create_timing_cache(data)
+        if cache is not None and config.set_timing_cache(cache, False):
+            return cache
+    except Exception:
+        pass
+    cache = config.create_timing_cache(b"")
+    if cache is not None:
+        config.set_timing_cache(cache, False)
+    return cache
+
+
+def _save_timing_cache(config, cache_path):
+    cache = config.get_timing_cache()
+    if cache is None:
+        return
+    serialized = cache.serialize()
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".timing-", dir=cache_path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(memoryview(serialized))
+        os.replace(tmp_path, cache_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _build_engine(onnx, engine, workspace_mib, context_profile, latent_shape, builder_optimization_level, precision, timing_cache_dir=None):
     if len(latent_shape) != 4 or type(latent_shape[0]) is not int or latent_shape[0] <= 0:
         raise ManifestError(f"Invalid latent_shape for TensorRT build: {latent_shape!r}")
     batch_size = latent_shape[0]
@@ -167,7 +212,8 @@ def _build_engine(onnx, engine, workspace_mib, context_profile, latent_shape, bu
             self.messages.append(f"{severity}: {message}")
 
     logger = Logger()
-    builder = network = parser = config = profile = monitor = serialized = None
+    builder = network = parser = config = profile = monitor = timing_cache = serialized = None
+    cache_path = None
     try:
         builder = trt.Builder(logger)
         network = builder.create_network(0)
@@ -186,11 +232,16 @@ def _build_engine(onnx, engine, workspace_mib, context_profile, latent_shape, bu
         if config.add_optimization_profile(profile) < 0:
             raise ManifestError("TensorRT rejected the context optimization profile.")
         config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_mib * 1024 * 1024)
+        if timing_cache_dir is not None:
+            cache_path = _timing_cache_path(timing_cache_dir, trt.__version__, workspace_mib, builder_optimization_level)
+            timing_cache = _load_timing_cache(config, cache_path)
         serialized = builder.build_serialized_network(network, config)
         if monitor.cancelled:
             raise comfy.model_management.InterruptProcessingException()
         if serialized is None:
             raise ManifestError(f"TensorRT {precision} compilation failed:\n" + "\n".join(logger.messages[-30:]))
+        if cache_path is not None:
+            _save_timing_cache(config, cache_path)
         with engine.open("wb") as handle:
             handle.write(memoryview(serialized))
         return {
@@ -200,7 +251,7 @@ def _build_engine(onnx, engine, workspace_mib, context_profile, latent_shape, bu
         }
     finally:
         # Tracebacks retain locals on failure; release TensorRT owners before staging cleanup.
-        parser = network = config = profile = monitor = builder = serialized = None
+        parser = network = config = profile = monitor = timing_cache = builder = serialized = None
 
 
 class ExportTensorRTPackage:
@@ -285,7 +336,8 @@ class ExportTensorRTPackage:
                     comfy.model_management.throw_exception_if_processing_interrupted()
                     profile = {"min": _CONTEXT_MIN, "opt": optimization_context_length, "max": maximum_context_length}
                     requirements = _build_engine(onnx, candidate, workspace_mib, profile,
-                                                 (batch_size, 4, height // 8, width // 8), builder_optimization_level, precision)
+                                                 (batch_size, 4, height // 8, width // 8), builder_optimization_level, precision,
+                                                 root / ".timing_cache")
                     publish_engine(package, chain, candidate, (width, height), precision, requirements, publication)
                 except BaseException as error:
                     # Failed tracing/build frames can retain the materialized UNet.

@@ -14,9 +14,9 @@ The manifest records the actual MODEL, CLIP, and VAE loading dtypes in `source.l
 | `fp16` | FP16 graph with existing explicit higher precision operations preserved. |
 | `bf16` | BF16 graph with existing explicit higher precision operations preserved; requires SM80 or newer. |
 
-The exporter uses TensorRT 11's [strongly typed precision rules](https://docs.nvidia.com/deeplearning/tensorrt/latest/api/migration/tensorrt-10x-to-11x-python-api-patterns.html) and writes the serialized plan directly to the package publication staging directory without post-build deserialization or validation inference.
+The exporter uses TensorRT 11's [strongly typed precision rules](https://docs.nvidia.com/deeplearning/tensorrt/latest/api/migration/tensorrt-10x-to-11x-python-api-patterns.html), reports build progress to ComfyUI with mid-build cancellation support, persists a per-GPU/config TensorRT timing cache under `models/tensorrt/.timing_cache` to speed up subsequent builds, and writes the serialized plan directly to the package publication staging directory without post-build deserialization or validation inference.
 
-Patched weights are materialized through ComfyUI's state-dict API into a separate UNet in memory before ONNX tracing, resolving deferred patches without tracing the shared input model. No merged checkpoint is written.
+Patched weights are materialized through ComfyUI's state-dict API into a separate UNet in memory (cast to the target precision during the CPU copy) before ONNX tracing, resolving deferred patches without tracing the shared input model. Other resident GPU models are unloaded before ONNX tracing and TensorRT compilation to maximize available VRAM. No merged checkpoint is written.
 
 `intermediate_directory` selects temporary disk storage, defaulting to `models/tensorrt/tmp`. Absolute paths and `~` are supported; relative paths use the ComfyUI directory. The field is locked and its value is ignored when RAM mode is enabled.
 

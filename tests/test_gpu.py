@@ -193,6 +193,25 @@ class EngineTests(unittest.TestCase):
                 support.exporter._build_engine(onnx, candidate, 64, {"min": 77, "opt": 77, "max": 154}, (1, 4, 8, 8), 0, "fp16")
             self.assertFalse(candidate.exists())
 
+    def test_timing_cache_created_reused_and_recovers_from_corrupt_file(self):
+        torch.set_grad_enabled(False)
+        support.TEST_ROOT.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=support.TEST_ROOT) as temporary:
+            root = Path(temporary)
+            cache_dir = root / ".timing_cache"
+            model = SmallUNet().cuda().half()
+            onnx = support.exporter._export_onnx(model, root / "cache.onnx", 64, 64, 77, "fp16")
+            support.exporter._build_engine(onnx, root / "first.engine", 64, {"min": 77, "opt": 77, "max": 154}, (1, 4, 8, 8), 0, "fp16", cache_dir)
+            caches = list(cache_dir.glob("*.cache"))
+            self.assertEqual(len(caches), 1)
+            self.assertGreater(caches[0].stat().st_size, 0)
+            support.exporter._build_engine(onnx, root / "second.engine", 64, {"min": 77, "opt": 77, "max": 154}, (1, 4, 8, 8), 0, "fp16", cache_dir)
+            self.assertTrue((root / "second.engine").is_file())
+            caches[0].write_bytes(b"not a valid tensorrt timing cache")
+            support.exporter._build_engine(onnx, root / "third.engine", 64, {"min": 77, "opt": 77, "max": 154}, (1, 4, 8, 8), 0, "fp16", cache_dir)
+            self.assertTrue((root / "third.engine").is_file())
+            self.assertGreater(caches[0].stat().st_size, len(b"not a valid tensorrt timing cache"))
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]], verbosity=2)
